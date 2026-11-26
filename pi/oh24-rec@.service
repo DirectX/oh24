@@ -1,0 +1,13 @@
+[Unit]
+Description=OH24: запись камеры onlinehome24 %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/srv/cams/record2.sh %i
+Restart=always
+RestartSec=5
+User=orangepi
+
+[Install]
+WantedBy=multi-user.target

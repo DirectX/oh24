@@ -1,0 +1,26 @@
+# --- секреты и персональные данные (никогда не коммитить) ---
+.env
+session_cookie.txt
+cameras.local.json
+recorder.cameras.local.list
+chrome.log
+
+# --- архивы/медиа/артефакты ---
+archive/
+*.ts
+*.mp4
+*.jpg
+*.png
+snapshots/
+
+# --- загружаемые бинари/зависимости ---
+pi/hls.min.js
+
+# --- мусор ---
+hdir/
+__pycache__/
+*.pyc
+.DS_Store
+bodies/
+js/
+*.ndjson

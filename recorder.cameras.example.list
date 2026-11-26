@@ -1,0 +1,3 @@
+# Скопируйте в recorder.cameras.local.list и подставьте реальные ссылки (см. oh24.py cameras --refresh)
+# Формат: OK|ID|Имя|URL (#OK — выключено)
+#OK|1001|Камера Пример 1|https://example.a.trbcdn.net/hls/stream/cam1001/index.m3u8?md5=REPLACE_ME

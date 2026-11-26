@@ -1,0 +1,6 @@
+[Unit]
+Description=OH24: ротация архива камер
+
+[Service]
+Type=oneshot
+ExecStart=/srv/cams/clean.sh

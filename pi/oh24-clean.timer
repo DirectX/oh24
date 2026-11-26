@@ -1,0 +1,9 @@
+[Unit]
+Description=OH24: ротация архива камер каждые 2 мин
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

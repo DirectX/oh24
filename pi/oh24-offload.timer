@@ -1,0 +1,10 @@
+[Unit]
+Description=OH24: выгрузка на NAS каждые 10 мин
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

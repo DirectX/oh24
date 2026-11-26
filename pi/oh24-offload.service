@@ -1,0 +1,12 @@
+[Unit]
+Description=OH24: выгрузка сегментов архива на NAS
+
+[Service]
+Type=oneshot
+ExecStart=/srv/cams/offload.sh
+User=orangepi
+Nice=19
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=timers.target

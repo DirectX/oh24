@@ -1,0 +1,20 @@
+[
+ {
+  "id": 1001,
+  "name": "Камера Пример 1",
+  "cover": "",
+  "blocked": false,
+  "link": "https://example.a.trbcdn.net/hls/stream/cam1001/index.m3u8?md5=REPLACE_ME",
+  "message": null,
+  "online": true
+ },
+ {
+  "id": 1002,
+  "name": "Камера Пример 2",
+  "cover": "",
+  "blocked": false,
+  "link": "https://example.a.trbcdn.net/hls/stream/cam1002/index.m3u8?md5=REPLACE_ME",
+  "message": null,
+  "online": true
+ }
+]
