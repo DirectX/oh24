@@ -336,25 +336,68 @@ $('bSnap').onclick=async()=>{
   await loadShots();openShot(r.id)}
  catch(e){toast('ошибка: '+e.message)}};
 
-/* ---------- live-подсветка лиц (SSE) ---------- */
+/* ---------- live-подсветка лиц (SSE + интерполяция) ----------
+   Сервер детектит ~1 Гц по ЗАКРЫТЫМ сегментам и маркирует (seg, off) в HLS-таймлайне.
+   Видео отстаёт от live-края на ~8 с, поэтому детект приходит «в будущее»:
+   рамка рисуется, когда видео доходит до t=frag.start+off, и плавно интерполируется
+   между двумя соседними точками — эффект распознавания на каждом кадре из 25. */
+let TFACES={},TW=0,TH=0,rafId=null;
 $('bLiveFaces').onclick=()=>{liveOn=!liveOn;$('bLiveFaces').className=liveOn?'on':'';
  if(liveOn)startSSE();else stopSSE()};
 function startSSE(){stopSSE();ES=new EventSource('/faces/sse');
- ES.onmessage=e=>{const d=JSON.parse(e.data);
-  if(mode=='live'&&cur&&d.cam==cur.id)drawOv(d);
-  else clearOv()};
+ ES.onmessage=e=>feedT(JSON.parse(e.data));
  ES.onerror=()=>{/* авто-ретрай у EventSource */}}
-function stopSSE(){if(ES){ES.close();ES=null}clearOv()}
-function drawOv(d){const c=$('ov'),ctx=c.getContext('2d');
- c.width=d.w;c.height=d.h;ctx.clearRect(0,0,c.width,c.height);
- for(const f of d.faces){ctx.lineWidth=Math.max(2,c.width/500);
-  ctx.strokeStyle=f.person_id?'#3ddc84':'#ffffff';
-  ctx.strokeRect(f.bbox[0],f.bbox[1],f.bbox[2]-f.bbox[0],f.bbox[3]-f.bbox[1]);
-  if(f.name){ctx.font=(c.width/40)+'px system-ui';ctx.fillStyle='#0a5c30';
-   const t=f.name+' '+Math.round(f.sim*100)+'%';const wpx=ctx.measureText(t).width+8;
-   ctx.fillRect(f.bbox[0],f.bbox[1]-c.width/34,wpx,c.width/34);
-   ctx.fillStyle='#fff';ctx.fillText(t,f.bbox[0]+4,f.bbox[1]-c.width/80)}}}
-function clearOv(){const c=$('ov'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height)}
+function stopSSE(){if(ES){ES.close();ES=null}TFACES={};clearOv()}
+function feedT(d){
+ if(mode!='live'||!cur||d.cam!=cur.id)return;
+ TW=d.w;TH=d.h;
+ const b=v.buffered;
+ if(!b.length)return;
+ // Край буфера = контент последнего закрытого сегмента. Детект на (off внутри dur)
+ // сыграет через (dur-off) до края => t видео = bufferedEnd-(dur-off).
+ // И playhead, и край идут 1:1 со стеновыми часами, так что t не «плывёт»
+ // при скольжении окна/разных длительностях; при залипании буфера t замрёт
+ // вместе с контентом — синхрон сохраняется.
+ const t=b.end(b.length-1)-(d.dur-d.off);
+ for(const f of d.faces){
+  const rec=TFACES[f.tid]||(TFACES[f.tid]={pts:[]});
+  rec.pts.push({t,x:f.bbox[0],y:f.bbox[1],w:f.bbox[2]-f.bbox[0],h:f.bbox[3]-f.bbox[1],
+   name:f.name,sim:f.sim,pid:f.person_id,score:f.score});
+  if(rec.pts.length>10)rec.pts.shift()}
+}
+function ovLoop(){
+ rafId=requestAnimationFrame(ovLoop);
+ const c=$('ov'),ctx=c.getContext('2d');
+ if(mode!='live'||!liveOn||!Object.keys(TFACES).length){
+  if(c.width){c.width=0;c.height=0}return}
+ c.width=TW;c.height=TH;ctx.clearRect(0,0,TW,TH);
+ const vt=v.currentTime,now=performance.now()/1000;
+ for(const tid in TFACES){
+  const pts=TFACES[tid].pts;
+  // отбрасываем точки далеко в прошлом
+  while(pts.length&&pts[0].t<vt-6)pts.shift();
+  if(!pts.length){delete TFACES[tid];continue}
+  let a=null,b=null;
+  for(let i=0;i<pts.length;i++){if(pts[i].t<=vt){a=pts[i];b=pts[i+1]||null}else break}
+  if(!a)continue;                       // детект ещё не наступил по времени видео
+  if(!b&&vt-a.t>2.5){delete TFACES[tid];continue}  // лицо пропало — гасим
+  let p=a;
+  if(b&&b.t>a.t){const al=Math.min(1,(vt-a.t)/(b.t-a.t));
+   p={x:a.x+(b.x-a.x)*al,y:a.y+(b.y-a.y)*al,w:a.w+(b.w-a.w)*al,h:a.h+(b.h-a.h)*al,
+      name:al<.5?a.name:b.name,sim:al<.5?a.sim:b.sim,pid:al<.5?a.pid:b.pid}}
+  if(!p)continue;
+  const alpha=!b?Math.max(0,1-(vt-a.t-1.5)/1):1;   // фейд-аут при пропаже
+  ctx.globalAlpha=alpha;
+  ctx.lineWidth=Math.max(2,TW/450);
+  ctx.strokeStyle=p.pid?'#3ddc84':'#ffffff';
+  ctx.strokeRect(p.x,p.y,p.w,p.h);
+  if(p.name){ctx.font=(TW/38)+'px system-ui';ctx.fillStyle='#0a5c30';
+   const lbl=p.name+' '+Math.round(p.sim*100)+'%',wpx=ctx.measureText(lbl).width+8;
+   ctx.fillRect(p.x,p.y-TW/32,wpx,TW/32);
+   ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-TW/75)}}
+ ctx.globalAlpha=1}
+function clearOv(){const c=$('ov'),ctx=c.getContext('2d');c.width=0;c.height=0}
+rafId=requestAnimationFrame(ovLoop);
 
 /* ---------- лица: галерея ---------- */
 async function loadShots(){

@@ -43,8 +43,12 @@ CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 VIDEO_DIR = os.environ.get("OH24_VIDEO_DIR", "/srv/cams/video")
 NAS_DIR = os.environ.get("FACESD_NAS", "/srv/cams/backup/oh24-cams")
 DET_THRESH = float(os.environ.get("FACESD_DET_THRESH", "0.35"))
-MATCH_THRESH = float(os.environ.get("FACESD_MATCH_THRESH", "0.55"))
-MON_FPS = float(os.environ.get("FACESD_MON_FPS", "0.5"))   # кадров/сек на камеру
+MATCH_THRESH = float(os.environ.get("FACESD_MATCH_THRESH", "0.70"))  # ~cos 0.40 в шкале similarity_score
+MIN_FACE = int(os.environ.get("FACESD_MIN_FACE", "20"))              # px: отсев шумных рамок на кадрах камер
+ENROLL_MIN_FACE = 28                                                 # px: мин. качество лица для галереи
+ENROLL_MIN_SCORE = 0.45
+MON_FPS = float(os.environ.get("FACESD_MON_FPS", "1.0"))  # детектов/сек на камеру (удачные кадры)
+SHARP_MIN = float(os.environ.get("FACESD_SHARP_MIN", "4.0"))  # дисперсия Лапласиана, «не размыто»
 DB = os.path.join(FACES_DIR, "faces.db")
 
 os.makedirs(FACES_DIR, exist_ok=True)
@@ -76,6 +80,23 @@ with _lock, db() as c:
                                      bbox TEXT, emb BLOB, score REAL, ts TEXT);
     CREATE TABLE IF NOT EXISTS config(cam TEXT PRIMARY KEY, monitor INTEGER DEFAULT 0);
     """)
+    # миграция: путь к файлу для импортированных лиц (у старых строк NULL -> кроп из скриншота)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(faces)")]
+    if "file" not in cols:
+        c.execute("ALTER TABLE faces ADD COLUMN file TEXT")
+        # старые импортированные лица (shot_id NULL, file NULL): свяжем с файлами
+        # persons/<pid>/face_*.jpg по порядку id
+        rows = c.execute("""SELECT id, person_id FROM faces
+                            WHERE shot_id IS NULL AND file IS NULL AND person_id IS NOT NULL
+                            ORDER BY id""").fetchall()
+        by_p = {}
+        for fid, pid in rows:
+            by_p.setdefault(pid, []).append(fid)
+        import glob as _g
+        for pid, fids in by_p.items():
+            files = sorted(_g.glob(os.path.join(FACES_DIR, "persons", str(pid), "face_*.jpg")))
+            for fid, fp in zip(fids, files):
+                c.execute("UPDATE faces SET file=? WHERE id=?", (fp, fid))
 
 _gallery = {"mat": None, "labels": None, "ver": -1}
 def gallery():
@@ -101,11 +122,17 @@ def match_emb(emb):
     return labels[i], float(sims[i])
 
 # ---------- лица ----------
-def detect_faces(img):
-    """-> [{bbox, score, kps, emb, person_id, name, sim}]"""
+def face_w(bbox): return bbox[2] - bbox[0]
+
+def detect_faces(img, min_face=None):
+    """-> [{bbox, score, kps, emb, person_id, name, sim}]; мелкие рамки отсекаются."""
+    lim = min_face if min_face is not None else MIN_FACE
     dets, kpss = detector.detect(img, max_num=20)
     out = []
     for i in range(dets.shape[0]):
+        bbox = [int(x) for x in dets[i][:4]]
+        if face_w(bbox) < lim:
+            continue
         try:
             aligned = norm_crop(img, kpss[i], image_size=EMB_SIZE)
             emb = recognizer.get_feat(aligned).flatten().astype(np.float32)
@@ -117,7 +144,7 @@ def detect_faces(img):
             with db() as c:
                 row = c.execute("SELECT name FROM persons WHERE id=?", (pid,)).fetchone()
             name = row[0] if row else None
-        out.append({"bbox": [int(x) for x in dets[i][:4]], "score": round(float(dets[i][4]), 3),
+        out.append({"bbox": bbox, "score": round(float(dets[i][4]), 3),
                     "emb": emb, "person_id": pid, "name": name, "sim": round(sim, 3)})
     return out
 
@@ -129,24 +156,27 @@ def load_shot_image(shot_id):
     if not row: return None
     return cv2.imdecode(np.fromfile(row[0], dtype=np.uint8), cv2.IMREAD_COLOR)
 
-def save_person_photo(pid, emb, crop_img, shot_id, bbox, score):
+def save_person_photo(pid, emb, crop_img, shot_id, bbox, score, file_path=None):
     pdir = os.path.join(FACES_DIR, "persons", str(pid)); os.makedirs(pdir, exist_ok=True)
     with db() as c:
         n = c.execute("SELECT COUNT(*) FROM faces WHERE person_id=?", (pid,)).fetchone()[0]
-    path = os.path.join(pdir, f"face_{int(time.time())}_{n}.jpg")
-    ok, buf = cv2.imencode(".jpg", crop_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    if not ok: return None
-    buf.tofile(path)
+    path = file_path or os.path.join(pdir, f"face_{int(time.time())}_{n}.jpg")
+    if file_path is None:
+        ok, buf = cv2.imencode(".jpg", crop_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok: return None
+        buf.tofile(path)
     with db() as c:
-        c.execute("INSERT INTO faces(person_id, shot_id, bbox, emb, score, ts) VALUES(?,?,?,?,?,?)",
+        c.execute("INSERT INTO faces(person_id, shot_id, bbox, emb, score, ts, file) VALUES(?,?,?,?,?,?,?)",
                   (pid, shot_id, json.dumps(bbox), _emb_blob(emb), score,
-                   datetime.now().isoformat(timespec="seconds")))
+                   datetime.now().isoformat(timespec="seconds"), path))
         return c.execute("SELECT last_insert_rowid()").fetchone()[0]
 
 def enroll_from(img, face_idx, person_id, name, shot_id, faces=None):
-    faces = faces or detect_faces(img)
+    faces = faces or detect_faces(img, min_face=ENROLL_MIN_FACE)
     if face_idx >= len(faces): return {"error": "face_idx вне диапазона"}
     f = faces[face_idx]
+    if f["score"] < ENROLL_MIN_SCORE:
+        return {"error": f"лицо слишком неуверенное ({f['score']:.2f} < {ENROLL_MIN_SCORE}) — выберите кадр получше"}
     x1, y1, x2, y2 = f["bbox"]
     h, w = img.shape[:2]
     crop = img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
@@ -235,17 +265,94 @@ def take_snapshot(body):
 
 # ---------- мониторинг (SSE) ----------
 def monitor_enabled():
+    """Те же правила, что рисует UI: дефолт — лифты, сохранённые строки перекрывают."""
+    cams = {}
+    for cid, m in _cams().items():
+        cams[cid] = 1 if "лифт" in m["name"].lower() else 0
     with db() as c:
-        rows = c.execute("SELECT cam, monitor FROM config WHERE monitor=1").fetchall()
-    cams = {r[0] for r in rows}
-    if not rows:  # значение по умолчанию: лифтовые камеры
-        cams = {cid for cid, m in _cams().items() if "лифт" in m["name"].lower()}
-    return cams
+        for cid, mon in c.execute("SELECT cam, monitor FROM config"):
+            cams[cid] = mon
+    return {cid for cid, v in cams.items() if v}
 
 _sse_clients = []
+
+LIVE_DIR = os.environ.get("OH24_LIVE_DIR", "/dev/shm/live")
+
+def playlist(prefix):
+    """[(sn, filename, dur)] из RAM-плейлиста; запись в плейлисте = закрытый сегмент."""
+    try:
+        txt = open(os.path.join(LIVE_DIR, prefix, "index.m3u8"), encoding="utf-8").read()
+    except OSError:
+        return []
+    segs, seq, dur = [], 0, 0.0
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            seq = int(s.split(":", 1)[1])
+        elif s.startswith("#EXTINF:"):
+            m = re.match(r"#EXTINF:([\d.]+)", s)
+            if m: dur = float(m.group(1))
+        elif s and not s.startswith("#"):
+            segs.append((seq, s, dur)); seq += 1
+    return segs
+
+def sharpness(img):
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if g.shape[1] > 480:
+        g = cv2.resize(g, (480, int(g.shape[0] * 480 / g.shape[1])))
+    return float(cv2.Laplacian(g, cv2.CV_64F).var())
+
+def best_frame(seg_path, dur, tag):
+    """3 кандидата по сегменту -> самый резкий. Возвращает (off, img, sharp)."""
+    best = None
+    for frac in (0.25, 0.5, 0.75):
+        off = round(dur * frac, 2)
+        out = f"/tmp/mbf_{tag}.jpg"
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", str(off), "-i", seg_path,
+                            "-frames:v", "1", "-q:v", "2", out], capture_output=True)
+        if r.returncode: continue
+        img = cv2.imread(out)
+        if img is None: continue
+        sh = sharpness(img)
+        if best is None or sh > best[2]:
+            best = (off, img, sh)
+    return best
+
+def _iou(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    union = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
+    return inter / union if union else 0.0
+
+_tracks, _next_tid = {}, {}
+def associate(cam, faces):
+    """Жадное IoU-сопоставление с предыдущим состоянием -> стабильные tid для интерполяции."""
+    tr = _tracks.setdefault(cam, {})
+    now = time.time()
+    used = set()
+    for f in sorted(faces, key=lambda x: -x["score"]):
+        best_id, best_iou = None, 0.25
+        for tid, s in tr.items():
+            if tid in used: continue
+            iou = _iou(s["bbox"], f["bbox"])
+            if iou > best_iou: best_id, best_iou = tid, iou
+        if best_id is None:
+            _next_tid[cam] = _next_tid.get(cam, 0) + 1
+            best_id = _next_tid[cam]
+        tr[best_id] = {"bbox": f["bbox"], "ts": now}
+        used.add(best_id)
+        f["tid"] = best_id
+    for tid in [t for t, s in tr.items() if now - s["ts"] > 30]:
+        tr.pop(tid, None)
+    return faces
+
 def monitor_loop():
-    """Один поток: по очереди по включённым камерам берёт live-кадр, ищет лица,
-    рассылает клиентам SSE. Интервал на камеру = 1/MON_FPS."""
+    """1 Гц: свежий ЗАКРЫТЫЙ сегмент из RAM-окна -> лучший по резкости кадр -> детект.
+    Детект маркируется (sn, off) в координатах HLS-таймлайна: клиент рисует его
+    с опережением (видео отстаёт от live-края) и интерполирует между точками,
+    создавая эффект непрерывного распознавания на 25 fps."""
     while True:
         cams = monitor_enabled()
         meta_all = _cams()
@@ -255,20 +362,25 @@ def monitor_loop():
             meta = meta_all.get(cid)
             if not meta: continue
             t0 = time.time()
-            tmp = f"/tmp/mon_{cid}.jpg"
-            if grab_local_latest(meta["prefix"], tmp):
-                img = cv2.imread(tmp)
-                if img is not None:
-                    with _lock:
-                        faces = detect_faces(img)
-                    payload = {"cam": cid, "cam_name": meta["name"], "ts": time.time(),
-                               "w": img.shape[1], "h": img.shape[0],
-                               "faces": [{k: v for k, v in f.items() if k != "emb"} for f in faces]}
-                    for q in list(_sse_clients):
-                        try: q.append(payload)
-                        except Exception: pass
-            dt = time.time() - t0
-            time.sleep(max(0.2, 1.0 / MON_FPS - dt))
+            segs = playlist(meta["prefix"])
+            if not segs:
+                time.sleep(1); continue
+            sn, fname, dur = segs[-1]
+            bf = best_frame(os.path.join(LIVE_DIR, meta["prefix"], fname), dur, cid)
+            if bf:
+                off, img, sh = bf
+                with _lock:
+                    faces = detect_faces(img)
+                associate(cid, faces)
+                payload = {"cam": cid, "cam_name": meta["name"], "wall": time.time(),
+                           "seg": sn, "off": off, "dur": dur,
+                           "sharp": round(sh, 1), "good": sh >= SHARP_MIN,
+                           "w": img.shape[1], "h": img.shape[0],
+                           "faces": [{k: v for k, v in f.items() if k != "emb"} for f in faces]}
+                for q in list(_sse_clients):
+                    try: q.append(payload)
+                    except Exception: pass
+            time.sleep(max(0.2, 1.0 / MON_FPS - (time.time() - t0)))
 
 threading.Thread(target=monitor_loop, daemon=True).start()
 
@@ -324,14 +436,21 @@ class H(BaseHTTPRequestHandler):
             self._json(out)
         elif m := re.fullmatch(r"/thumb/(\d+)\.jpg", u.path):
             with db() as c:
-                row = c.execute("SELECT shot_id, bbox FROM faces WHERE id=?", (int(m.group(1)),)).fetchone()
+                row = c.execute("SELECT shot_id, bbox, file FROM faces WHERE id=?", (int(m.group(1)),)).fetchone()
             if not row: return self._json({"error": "нет лица"}, 404)
-            img = load_shot_image(row[0]) if row[0] else None
-            if img is None: return self._json({"error": "нет кадра"}, 404)
-            x1, y1, x2, y2 = json.loads(row[1])
-            h, w = img.shape[:2]
-            crop = img[max(0, y1 - 10):min(h, y2 + 10), max(0, x1 - 10):min(w, x2 + 10)]
-            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            shot_id, bbox_s, fpath = row
+            img = None
+            if fpath and os.path.isfile(fpath):
+                # импортированное/зачислённое лицо: файл уже содержит кроп
+                img = cv2.imdecode(np.fromfile(fpath, dtype=np.uint8), cv2.IMREAD_COLOR)
+            elif shot_id and bbox_s:
+                base = load_shot_image(shot_id)
+                if base is not None:
+                    x1, y1, x2, y2 = json.loads(bbox_s)
+                    h, w = base.shape[:2]
+                    img = base[max(0, y1 - 10):min(h, y2 + 10), max(0, x1 - 10):min(w, x2 + 10)]
+            if img is None: return self._json({"error": "нет изображения"}, 404)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if not ok: return self._json({"error": "код"}, 500)
             data = buf.tobytes()
             self.send_response(200); self.send_header("Content-Type", "image/jpeg")
@@ -384,7 +503,8 @@ class H(BaseHTTPRequestHandler):
             else:
                 return self._json({"error": "нужен shot или img_b64"}, 400)
             with _lock:
-                faces = detect_faces(img)
+                # фото пользователя — мелкое лицо нормально (close-up), фильтр размера не трогаем
+                faces = detect_faces(img, min_face=0 if b.get("img_b64") else None)
             self._json({"w": img.shape[1], "h": img.shape[0],
                         "faces": [{k: v for k, v in f.items() if k != "emb"} for f in faces]})
         elif u.path == "/api/enroll":
@@ -419,8 +539,9 @@ class H(BaseHTTPRequestHandler):
             img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
             if img is None: return self._json({"error": "не картинка"}, 400)
             with _lock:
-                faces = detect_faces(img)
-            if not faces: return self._json({"error": "лицо не найдено на фото"}, 422)
+                # пользовательское фото: размер не фильтруем, только уверенность детектора
+                faces = [f for f in detect_faces(img, min_face=0) if f["score"] >= ENROLL_MIN_SCORE]
+            if not faces: return self._json({"error": "лицо не найдено или слишком мелкое/нечёткое"}, 422)
             r = enroll_from(img, 0, pid, None, None, faces=faces)
             self._json(r)
         elif m := re.fullmatch(r"/api/faces/(\d+)/move", u.path):
