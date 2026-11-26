@@ -22,6 +22,7 @@ def load_env(path=None):
 load_env()
 
 VIDEO_DIR = os.environ.get("OH24_VIDEO_DIR", "/srv/cams/video")
+LIVE_DIR = os.environ.get("OH24_LIVE_DIR", "/dev/shm/live")
 CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 HLSJS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hls.min.js")
 HOME_LABEL = os.environ.get("OH24_HOME_LABEL", "Камеры")
@@ -49,6 +50,10 @@ def cameras():
 
 def state():
     cams = cameras()
+    try:
+        live_names = set(os.listdir(LIVE_DIR))
+    except FileNotFoundError:
+        live_names = set()
     for c in cams:
         days = set()
         try:
@@ -60,6 +65,8 @@ def state():
         except FileNotFoundError:
             pass
         c["days"] = sorted(days, reverse=True)
+        if c["prefix"] in live_names:
+            c["near"] = f"/live/{urllib.parse.quote(c['prefix'])}/index.m3u8"
     return cams
 
 def find_files(prefix, day):
@@ -271,10 +278,17 @@ function setTab(t){$('tabV').className=t=='v'?'on':'';$('tabF').className=t=='f'
  if(t=='f'){loadShots();loadPersons();loadMonCfg()}else{stopSSE()}}
 
 /* ---------- видео ---------- */
-function mkHls(){if(hls){hls.destroy();hls=null}
+function mkHls(live){if(hls){hls.destroy();hls=null}
  if(!Hls.isSupported()){note.textContent='hls.js не поддерживается';return null}
- hls=new Hls({lowLatencyMode:false});hls.attachMedia(v);
- hls.on(Hls.Events.ERROR,(e,d)=>{if(d.fatal)note.textContent='ошибка: '+d.details});
+ const cfg={lowLatencyMode:false};
+ if(live){cfg.liveSyncDurationCount=2;cfg.liveMaxLatencyDurationCount=6}
+ hls=new Hls(cfg);hls.attachMedia(v);
+ hls.on(Hls.Events.ERROR,(e,d)=>{if(!d.fatal)return;
+   const fromBuf=hls&&hls.url&&hls.url.indexOf('/live/')===0;
+   if(live&&fromBuf&&d.type===Hls.ErrorTypes.NETWORK_ERROR){
+     note.textContent='буфер недоступен — пробую CDN…';
+     if(cur&&cur.live)playUrl(cur.live,cur.name+' — прямой эфир (CDN)','live');return}
+   note.textContent='ошибка: '+d.details});
  return hls}
 function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
  const d=document.createElement('div');d.className='cam'+(cur&&cur.id==c.id?' on':'');
@@ -294,12 +308,13 @@ async function renderSegs(){if(!cur)return;
   $('segs').appendChild(d);
   const o=document.createElement('option');o.value=f;o.textContent=`${hh}:${mm}`;$('seg').appendChild(o)}
  if(list.length)$('bDl').href='/media/'+encodeURIComponent(list[0][1])}
-function playUrl(u,label,md,seg){const h=mkHls();if(!h)return;h.loadSource(u);h.startLoad();
+function playUrl(u,label,md,seg){const h=mkHls(md=='live');if(!h)return;h.loadSource(u);h.startLoad();
  mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:''}
 function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f)}
 function goLive(){if(!cur)return;
+ if(cur.near){playUrl(cur.near,cur.name+' — прямой эфир (свой буфер, ~8 с)','live');return}
  if(!cur.live){note.textContent='камера офлайн';return}
- playUrl(cur.live,cur.name+' — прямой эфир','live')}
+ playUrl(cur.live,cur.name+' — прямой эфир (CDN)','live')}
 $('bLive').onclick=goLive;
 $('bPlay').onclick=()=>playSeg($('seg').value,'сегмент '+$('seg').value);
 $('bDay').onclick=()=>playUrl(`/day.m3u8?cam=${cur.id}&day=${$('day').value}`,`весь день ${$('day').value}`,'day');
@@ -511,6 +526,23 @@ class H(BaseHTTPRequestHandler):
         status, data, ct = faces_proxy(sub, u.query, method, body, ctype)
         self._send(status, data, ct)
     def do_HEAD(self): self.do_GET()
+    def _live_file(self, rest):
+        # /live/<prefix>/<файл> из RAM-буфера nearlive
+        prefix, _, fname = rest.partition("/")
+        prefix = urllib.parse.unquote(prefix)
+        alt = prefix.encode("latin-1", "ignore").decode("utf-8", "ignore")
+        full = None
+        for cand in (prefix, alt):
+            p = os.path.join(LIVE_DIR, cand, os.path.basename(fname))
+            if os.path.isfile(p):
+                full = p; break
+        if not full:
+            return self._send(404, "нет файла", "text/plain; charset=utf-8")
+        data = open(full, "rb").read()
+        ct = ("application/vnd.apple.mpegurl" if full.endswith(".m3u8")
+              else "video/mp2t")
+        cc = "no-cache" if full.endswith(".m3u8") else "max-age=3600"
+        self._send(200, data, ct, {"Cache-Control": cc})
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
@@ -539,6 +571,8 @@ class H(BaseHTTPRequestHandler):
                        "application/vnd.apple.mpegurl")
         elif u.path.startswith("/media/"):
             self._file(urllib.parse.unquote(u.path[len("/media/"):]))
+        elif u.path.startswith("/live/"):
+            self._live_file(u.path[len("/live/"):])
         elif u.path.startswith("/faces/"):
             self._proxy(urllib.parse.unquote(u.path[len("/faces/"):]), "GET")
         else:
