@@ -1,0 +1,17 @@
+[Unit]
+Description=OH24: демон распознавания лиц (NPU RK3588)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /srv/cams/facesd.py
+Restart=always
+RestartSec=5
+User=orangepi
+# запись важнее: низкие приоритеты CPU/IO, одна NPU-очередь
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=5
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

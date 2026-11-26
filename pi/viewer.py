@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""oh24-viewer — лёгкий веб-плеер архива/лайв камер onlinehome24.
+"""oh24-viewer — веб-плеер архива/лайв камер onlinehome24 + интерфейс лиц.
 
 Принципы:
   * НЕ влияет на запись: только чтение файлов с карты, stdlib, Nice=19,
-    IOSchedulingClass=idle, MemoryMax=128M (задаётся systemd-юнитом).
+    IOSchedulingClass=idle, MemoryMax (задаётся systemd-юнитом).
   * Live идут напрямую с CDN платформы (CORS позволяет) — сервер их не проксирует.
-  * Архив: .m3u8-плейлисты генерируются на лету из имён файлов сегментов,
-    сам транспорт (video/mp2t) отдаётся с Range-поддержкой.
+  * Архив: .m3u8-плейлисты генерируются на лету; транспорт отдаётся с Range.
+  * Всё, что касается лиц, проксируется в facesd (127.0.0.1:8091) на /faces/*.
 """
-import json, os, re, threading, urllib.parse
+import json, os, re, threading, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def load_env(path=None):
@@ -26,6 +26,7 @@ CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 HLSJS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hls.min.js")
 HOME_LABEL = os.environ.get("OH24_HOME_LABEL", "Камеры")
 PORT = int(os.environ.get("OH24_VIEWER_PORT", "8090"))
+FACESD = os.environ.get("OH24_FACESD", "http://127.0.0.1:8091")
 
 SEG_RE = re.compile(r"^(?P<prefix>.+)_(?P<d>\d{8})_(?P<t>\d{6})\.ts$")
 
@@ -62,7 +63,6 @@ def state():
     return cams
 
 def find_files(prefix, day):
-    """day='YYYY-MM-DD' -> [(start_hhmmss, filename, size)] sorted."""
     d = day.replace("-", "")
     out = []
     for f in os.listdir(VIDEO_DIR):
@@ -100,7 +100,7 @@ PAGE = """<!doctype html><html lang=ru><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>__HOME_LABEL__ — камеры</title>
 <script src=/hls.min.js></script><style>
-:root{--bg:#111418;--pan:#1b2026;--txt:#e8eaed;--dim:#9aa4af;--acc:#4da3ff;--grn:#3ddc84}
+:root{--bg:#111418;--pan:#1b2026;--txt:#e8eaed;--dim:#9aa4af;--acc:#4da3ff;--grn:#3ddc84;--red:#ff5d5d}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);
 font:14px/1.45 system-ui,sans-serif;display:flex;height:100vh;height:100dvh;overflow:hidden}
 #side{width:230px;background:var(--pan);padding:10px;overflow-y:auto;flex-shrink:0}
@@ -109,13 +109,24 @@ cursor:pointer;margin-bottom:2px;color:var(--txt);display:flex;justify-content:s
 #side .cam:hover{background:#242b33}#side .cam.on{background:#2b3a4d;color:var(--acc)}
 #side .off{color:var(--dim);font-size:12px}
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
+#tabs{display:flex;gap:4px;background:var(--pan);padding:6px 10px 0}
+#tabs button{background:transparent;color:var(--dim);border:0;border-bottom:2px solid transparent;
+padding:8px 14px;font:inherit;font-weight:600;cursor:pointer}
+#tabs button.on{color:var(--acc);border-bottom-color:var(--acc)}
 #bar{display:flex;gap:8px;padding:8px 12px;align-items:center;background:var(--pan);flex-wrap:wrap}
 #bar select,#bar button{background:#232a32;color:var(--txt);border:1px solid #333c46;
 border-radius:7px;padding:6px 10px;font:inherit;cursor:pointer}
 #bar button.pri{background:var(--acc);color:#04121f;border:0;font-weight:600}
+.view{flex:1;display:flex;flex-direction:column;min-height:0}
 #wrap{flex:1;display:flex;min-height:0}
-#stage{flex:1;display:flex;align-items:center;justify-content:center;background:#000;min-width:0}
-video{max-width:100%;max-height:100%;width:auto;height:auto}
+#stage{flex:1;display:flex;align-items:center;justify-content:center;background:#000;min-width:0;position:relative}
+#vbox{position:relative;display:flex;max-width:100%;max-height:100%}
+video{max-width:100%;max-height:100%;width:auto;height:auto;display:block}
+#ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.corner{position:absolute;top:8px;right:8px;z-index:5}
+.corner button{background:#000000a8;color:var(--txt);border:1px solid #ffffff30;border-radius:8px;
+padding:7px 11px;font:inherit;cursor:pointer;backdrop-filter:blur(4px)}
+.corner button.on{background:var(--acc);color:#04121f;border-color:var(--acc);font-weight:700}
 #segs{width:250px;background:var(--pan);overflow-y:auto;padding:8px;flex-shrink:0}
 #segs .seg{padding:7px 9px;border-radius:7px;cursor:pointer;margin-bottom:3px;
 font-variant-numeric:tabular-nums;display:flex;justify-content:space-between}
@@ -123,7 +134,46 @@ font-variant-numeric:tabular-nums;display:flex;justify-content:space-between}
 #segs .sz{color:var(--dim);font-size:12px}
 #note{color:var(--dim);padding:0 12px 8px}
 .sideNote{padding:10px 6px;color:var(--dim);font-size:12px}
-/* ---------- мобиль: сайдбар и сегменты — горизонтальные ленты чипов ---------- */
+/* ---- лица ---- */
+#faces{overflow:hidden}
+#fmain{flex:1;display:flex;min-height:0}
+#fthumbs{width:150px;background:var(--pan);overflow-y:auto;padding:6px;flex-shrink:0;
+display:flex;flex-direction:column;gap:6px}
+#fthumbs .th{cursor:pointer;border:2px solid transparent;border-radius:6px;overflow:hidden;position:relative}
+#fthumbs .th.on{border-color:var(--acc)}
+#fthumbs img{width:100%;display:block}
+#fthumbs .cap{position:absolute;left:0;right:0;bottom:0;background:#000000b0;color:#fff;
+font-size:10px;padding:1px 4px;font-variant-numeric:tabular-nums}
+#fstage{flex:1;display:flex;align-items:center;justify-content:center;background:#000;
+min-width:0;position:relative}
+#fbox{position:relative;display:inline-flex;max-width:100%;max-height:100%}
+#fimg{max-width:100%;max-height:100%;display:block}
+#rects{position:absolute;inset:0}
+.rect{position:absolute;border:2px solid #fff;cursor:pointer;border-radius:2px}
+.rect.known{border-color:var(--grn)}
+.rect .lbl{position:absolute;left:-2px;top:-22px;background:#000000c0;color:#fff;
+font-size:11px;padding:2px 6px;border-radius:4px;white-space:nowrap}
+.rect.known .lbl{background:#0a5c30d0}
+#fpanel{width:270px;background:var(--pan);overflow-y:auto;padding:10px;flex-shrink:0;font-size:13px}
+#fpanel h3{margin:12px 0 6px;font-size:13px;color:var(--acc)}
+#fpanel .person{display:flex;align-items:center;gap:8px;padding:5px;border-radius:6px}
+#fpanel .person:hover{background:#242b33}
+#fpanel .person img{width:38px;height:38px;border-radius:6px;object-fit:cover;background:#333}
+#fpanel label{display:flex;gap:6px;align-items:center;padding:2px 0;cursor:pointer}
+#fpanel input[type=text],#fpanel select,#dlg select,#fpanel input[type=file]{
+background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;padding:5px 7px;font:inherit;max-width:100%}
+#fpanel button{background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;
+padding:5px 9px;font:inherit;cursor:pointer}
+#fpanel button.pri{background:var(--acc);color:#04121f;border:0;font-weight:600}
+/* диалог */
+#dlgWrap{position:fixed;inset:0;background:#00000090;display:none;align-items:center;justify-content:center;z-index:50}
+#dlg{background:var(--pan);border:1px solid #333c46;border-radius:12px;padding:16px;min-width:300px;max-width:90vw}
+#dlg h3{margin:0 0 10px}#dlg .row{display:flex;gap:8px;margin:8px 0;align-items:center;flex-wrap:wrap}
+#dlg input,#dlg select{background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;padding:7px;font:inherit}
+#dlg button{background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:7px;padding:8px 12px;font:inherit;cursor:pointer}
+#dlg button.pri{background:var(--acc);color:#04121f;border:0;font-weight:700}
+#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#000000d0;
+color:#fff;padding:9px 16px;border-radius:9px;display:none;z-index:60;max-width:80vw}
 @media (max-width:760px){
  body{flex-direction:column}
  #side{width:100%;display:flex;align-items:center;gap:6px;padding:6px 8px;overflow-x:auto;
@@ -133,79 +183,264 @@ font-variant-numeric:tabular-nums;display:flex;justify-content:space-between}
  #side .cam{background:#242b33;border-radius:16px;padding:8px 13px;margin:0;flex-shrink:0}
  #side .cam.on{background:var(--acc);color:#04121f;font-weight:600}
  #side .off{display:none}
- #main{min-height:0}
- #bar{padding:6px 8px;gap:6px}
- #bar select,#bar button{padding:8px 10px}
- #wrap{flex-direction:column}
- #stage{min-height:0}
+ #bar{padding:6px 8px;gap:6px}#bar select,#bar button{padding:8px 10px}
+ #wrap{flex-direction:column}#stage{min-height:0}
  #segs{width:100%;display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;padding:6px 8px;
   flex-shrink:0;border-top:1px solid #2a313a}
  #segs .seg{background:#242b33;border-radius:14px;padding:7px 11px;margin:0;flex-shrink:0;
   white-space:nowrap;gap:8px}
  #segs .seg.on{background:var(--acc);color:#04121f}
  #note{padding:0 8px 4px;font-size:12px}
+ #fthumbs{width:92px}#fpanel{display:none}
 }
 </style></head><body>
 <div id=side><h1>📹 __HOME_LABEL__</h1><div id=cams></div>
 <div class=sideNote>live — напрямую с сервера дома;<br>архив — с карты OrangePi</div></div>
 <div id=main>
- <div id=bar>
-  <button id=bLive class=pri>🔴 Live</button>
-  <select id=day></select>
-  <span style="color:var(--dim)">архив:</span>
-  <select id=seg></select>
-  <button id=bPlay>▶ сегмент</button>
-  <button id=bDay>▶ весь день</button>
-  <a id=bDl style="margin-left:auto;color:var(--acc);text-decoration:none;align-self:center">⬇ скачать .ts</a>
+ <div id=tabs><button id=tabV class=on>📹 Видео</button><button id=tabF>😀 Лица</button></div>
+
+ <div class=view id=videoView>
+  <div id=bar>
+   <button id=bLive class=pri>🔴 Live</button>
+   <select id=day></select>
+   <span style="color:var(--dim)">архив:</span>
+   <select id=seg></select>
+   <button id=bPlay>▶ сегмент</button>
+   <button id=bDay>▶ весь день</button>
+   <button id=bSnap>📸 скриншот</button>
+   <a id=bDl style="margin-left:auto;color:var(--acc);text-decoration:none;align-self:center">⬇ .ts</a>
+  </div>
+  <div id=wrap><div id=stage>
+   <div id=vbox><video id=v controls autoplay muted playsinline></video><canvas id=ov></canvas></div>
+   <div class=corner><button id=bLiveFaces title="Подсветка лиц на live (если камера под мониторингом)">😀 лица</button></div>
+  </div><div id=segs></div></div>
+  <div id=note></div>
  </div>
- <div id=wrap><div id=stage><video id=v controls autoplay muted playsinline></video></div>
- <div id=segs></div></div>
- <div id=note></div>
+
+ <div class=view id=faces style=display:none>
+  <div id=fmain>
+   <div id=fthumbs></div>
+   <div id=fstage>
+    <div id=fbox><img id=fimg alt=""><div id=rects></div></div>
+    <div class=corner><button id=bAnno>🎯 разметка лиц</button></div>
+   </div>
+   <div id=fpanel>
+    <h3>Мониторинг камер</h3><div id=monCfg></div>
+    <h3>Люди</h3><div id=persons></div>
+    <h3>Добавить человека</h3>
+    <div style="display:flex;gap:6px;margin:6px 0"><input type=text id=newName placeholder="имя">
+     <button id=bAddPerson class=pri>+</button></div>
+    <h3>Импорт фото</h3>
+    <select id=impPerson></select>
+    <input type=file id=impFile accept=image/* style="margin:6px 0;width:100%">
+    <button id=bImport>⬆ загрузить лицо</button>
+   </div>
+  </div>
+  <div id=note2 style="color:var(--dim);padding:0 12px 8px"></div>
+ </div>
 </div>
+
+<div id=dlgWrap><div id=dlg>
+ <h3 id=dlgTitle>Лицо</h3>
+ <div id=dlgInfo></div>
+ <div class=row><select id=dlgPerson></select></div>
+ <div class=row><input type=text id=dlgName placeholder="или новое имя">
+  <button id=dlgCreate>создать</button></div>
+ <div class=row><button id=dlgOk class=pri>добавить в базу</button>
+  <button id=dlgCancel>отмена</button></div>
+</div></div>
+<div id=toast></div>
+
 <script>
-const v=document.getElementById('v'),camsEl=document.getElementById('cams'),
-dayEl=document.getElementById('day'),segEl=document.getElementById('seg'),
-segsEl=document.getElementById('segs'),note=document.getElementById('note');
-let CAMS=[],cur=null,hls=null;
+const $=id=>document.getElementById(id);
+const v=$('v'),note=$('note'),toastEl=$('toast');
+let CAMS=[],cur=null,hls=null,mode='live',curSeg=null,dayList=[];
+let ES=null,annoOn=false,liveOn=false,SHOTS=[],curShot=null,FACES=[],PERSONS=[];
+
+function toast(m,ms){toastEl.textContent=m;toastEl.style.display='block';
+ clearTimeout(toastEl._t);toastEl._t=setTimeout(()=>toastEl.style.display='none',ms||2500)}
+function esc(s){return String(s).replace(/</g,'&lt;')}
+async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({error:'не json'}));
+ if(!r.ok&&d.error)throw new Error(d.error);return d}
+function post(url,body){return j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
+
+/* ---------- вкладки ---------- */
+$('tabV').onclick=()=>{setTab('v')};$('tabF').onclick=()=>{setTab('f')};
+function setTab(t){$('tabV').className=t=='v'?'on':'';$('tabF').className=t=='f'?'on':'';
+ $('videoView').style.display=t=='v'?'flex':'none';$('faces').style.display=t=='f'?'flex':'none';
+ if(t=='f'){loadShots();loadPersons();loadMonCfg()}else{stopSSE()}}
+
+/* ---------- видео ---------- */
 function mkHls(){if(hls){hls.destroy();hls=null}
- if(!Hls.isSupported()){note.textContent='hls.js не поддерживается этим браузером';return null}
+ if(!Hls.isSupported()){note.textContent='hls.js не поддерживается';return null}
  hls=new Hls({lowLatencyMode:false});hls.attachMedia(v);
  hls.on(Hls.Events.ERROR,(e,d)=>{if(d.fatal)note.textContent='ошибка: '+d.details});
  return hls}
-function esc(s){return s.replace(/</g,'&lt;')}
-function renderCams(){camsEl.innerHTML='';for(const c of CAMS){
+function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
  const d=document.createElement('div');d.className='cam'+(cur&&cur.id==c.id?' on':'');
  d.innerHTML=`<span>${esc(c.name)}</span>`+(c.days.length?'':`<span class=off>нет архива</span>`);
- d.onclick=()=>{cur=c;renderCams();renderDays();goLive()};camsEl.appendChild(d)}}
-function renderDays(){dayEl.innerHTML='';for(const d of cur.days){
- const o=document.createElement('option');o.value=o.textContent=d;dayEl.appendChild(o)}renderSegs()}
+ d.onclick=()=>{cur=c;renderCams();renderDays();goLive()};$('cams').appendChild(d)}}
+function renderDays(){$('day').innerHTML='';for(const d of cur.days){
+ const o=document.createElement('option');o.value=o.textContent=d;$('day').appendChild(o)}renderSegs()}
 async function renderSegs(){if(!cur)return;
- const r=await fetch(`/api/segments?cam=${cur.id}&day=${dayEl.value}`);
- const list=await r.json();segsEl.innerHTML='';segEl.innerHTML='';
+ const list=await j(`/api/segments?cam=${cur.id}&day=${$('day').value}`);
+ dayList=list;$('segs').innerHTML='';$('seg').innerHTML='';
  for(const[t,f,sz]of list){
   const hh=t.slice(0,2),mm=t.slice(2,4);
   const d=document.createElement('div');d.className='seg';
   d.innerHTML=`<span>${hh}:${mm}–+10м</span><span class=sz>${(sz/1048576).toFixed(0)} МБ</span>`;
   d.onclick=()=>{document.querySelectorAll('.seg').forEach(x=>x.classList.remove('on'));
-   d.classList.add('on');playUrl('/seg.m3u8?f='+encodeURIComponent(f),`${cur.name} ${hh}:${mm}`)};
-  segsEl.appendChild(d);
-  const o=document.createElement('option');o.value=f;o.textContent=`${hh}:${mm}`;segEl.appendChild(o)}
- if(list.length)bDlShow('/media/'+encodeURIComponent(list[0][1]))}
-function bDlShow(u){bDl.href=u;note.textContent=''}
-function playUrl(u,label){const h=mkHls();if(!h)return;h.loadSource(u);h.startLoad();
- note.textContent=label?'▷ '+label:''}
+   d.classList.add('on');playSeg(f,`${cur.name} ${hh}:${mm}`)};
+  $('segs').appendChild(d);
+  const o=document.createElement('option');o.value=f;o.textContent=`${hh}:${mm}`;$('seg').appendChild(o)}
+ if(list.length)$('bDl').href='/media/'+encodeURIComponent(list[0][1])}
+function playUrl(u,label,md,seg){const h=mkHls();if(!h)return;h.loadSource(u);h.startLoad();
+ mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:''}
+function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f)}
 function goLive(){if(!cur)return;
- if(!cur.live){note.textContent='камера офлайн — live недоступен';return}
- playUrl(cur.live,cur.name+' — прямой эфир (напрямую с сервера)')}
-bLive.onclick=goLive;
-bPlay.onclick=()=>playUrl('/seg.m3u8?f='+encodeURIComponent(segEl.value),'сегмент '+segEl.value);
-bDay.onclick=()=>playUrl(`/day.m3u8?cam=${cur.id}&day=${dayEl.value}`,`весь день ${dayEl.value}`);
-dayEl.onchange=renderSegs;
-(async()=>{CAMS=await(await fetch('/api/state')).json();
+ if(!cur.live){note.textContent='камера офлайн';return}
+ playUrl(cur.live,cur.name+' — прямой эфир','live')}
+$('bLive').onclick=goLive;
+$('bPlay').onclick=()=>playSeg($('seg').value,'сегмент '+$('seg').value);
+$('bDay').onclick=()=>playUrl(`/day.m3u8?cam=${cur.id}&day=${$('day').value}`,`весь день ${$('day').value}`,'day');
+$('day').onchange=renderSegs;
+
+/* ---------- скриншоты ---------- */
+$('bSnap').onclick=async()=>{
+ if(!cur)return toast('выберите камеру');
+ let body;
+ if(mode=='live'||mode=='day'&&!curSeg){body={mode:'live',cam:cur.id}}
+ else{
+  let seg=curSeg,off=v.currentTime;
+  if(mode=='day'){let acc=0;for(const[t,f,sz]of dayList){if(off<acc+600){seg=f;off-=acc;break}acc+=600}}
+  body={mode:'seg',cam:cur.id,seg:seg,offset:off}}
+ try{toast('кадр…');const r=await post('/faces/api/snapshot',body);
+  if(r.error)throw new Error(r.error);
+  toast('скриншот №'+r.id+' сохранён');setTab('f');
+  await loadShots();openShot(r.id)}
+ catch(e){toast('ошибка: '+e.message)}};
+
+/* ---------- live-подсветка лиц (SSE) ---------- */
+$('bLiveFaces').onclick=()=>{liveOn=!liveOn;$('bLiveFaces').className=liveOn?'on':'';
+ if(liveOn)startSSE();else stopSSE()};
+function startSSE(){stopSSE();ES=new EventSource('/faces/sse');
+ ES.onmessage=e=>{const d=JSON.parse(e.data);
+  if(mode=='live'&&cur&&d.cam==cur.id)drawOv(d);
+  else clearOv()};
+ ES.onerror=()=>{/* авто-ретрай у EventSource */}}
+function stopSSE(){if(ES){ES.close();ES=null}clearOv()}
+function drawOv(d){const c=$('ov'),ctx=c.getContext('2d');
+ c.width=d.w;c.height=d.h;ctx.clearRect(0,0,c.width,c.height);
+ for(const f of d.faces){ctx.lineWidth=Math.max(2,c.width/500);
+  ctx.strokeStyle=f.person_id?'#3ddc84':'#ffffff';
+  ctx.strokeRect(f.bbox[0],f.bbox[1],f.bbox[2]-f.bbox[0],f.bbox[3]-f.bbox[1]);
+  if(f.name){ctx.font=(c.width/40)+'px system-ui';ctx.fillStyle='#0a5c30';
+   const t=f.name+' '+Math.round(f.sim*100)+'%';const wpx=ctx.measureText(t).width+8;
+   ctx.fillRect(f.bbox[0],f.bbox[1]-c.width/34,wpx,c.width/34);
+   ctx.fillStyle='#fff';ctx.fillText(t,f.bbox[0]+4,f.bbox[1]-c.width/80)}}}
+function clearOv(){const c=$('ov'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height)}
+
+/* ---------- лица: галерея ---------- */
+async function loadShots(){
+ try{SHOTS=await j('/faces/api/shots')}catch(e){SHOTS=[]}
+ const el=$('fthumbs');el.innerHTML='';
+ for(const s of SHOTS){
+  const d=document.createElement('div');d.className='th'+(curShot&&curShot.id==s.id?' on':'');
+  const cn=(CAMS.find(c=>c.id==s.cam)||{}).name||s.cam;
+  d.innerHTML=`<img src="/faces/shot/${s.id}.jpg" loading=lazy><div class=cap>${esc(cn)}<br>${s.ts.slice(5,16).replace('T',' ')}</div>`;
+  d.onclick=()=>openShot(s.id);el.appendChild(d)}
+ if(!curShot&&SHOTS.length)openShot(SHOTS[0].id)}
+async function openShot(id){
+ curShot=SHOTS.find(s=>s.id==id)||{id:id};
+ document.querySelectorAll('#fthumbs .th').forEach(x=>x.classList.remove('on'));
+ const th=document.querySelector(`#fthumbs .th:nth-child(${SHOTS.findIndex(s=>s.id==id)+1})`);
+ if(th)th.classList.add('on');
+ $('fimg').src='/faces/shot/'+id+'.jpg';
+ $('note2').textContent='скриншот №'+id+' · '+((CAMS.find(c=>c.id==curShot.cam)||{}).name||curShot.cam||'')+' · '+(curShot.ts||'');
+ if(annoOn)doDetect();else{FACES=[];$('rects').innerHTML=''}}
+$('bAnno').onclick=()=>{annoOn=!annoOn;$('bAnno').className=annoOn?'on':'';
+ if(annoOn&&curShot)doDetect();else{$('rects').innerHTML='';FACES=[]}};
+async function doDetect(){
+ if(!curShot)return;$('note2').textContent='анализ…';
+ try{const d=await post('/faces/api/detect',{shot:curShot.id});
+  FACES=d.faces||[];drawRects(d.w,d.h);
+  $('note2').textContent='лиц найдено: '+FACES.length}catch(e){$('note2').textContent='ошибка: '+e.message}}
+function drawRects(w,h){const box=$('rects');box.innerHTML='';
+ FACES.forEach((f,i)=>{
+  const el=document.createElement('div');
+  el.className='rect'+(f.person_id?' known':'');
+  el.style.left=f.bbox[0]/w*100+'%';el.style.top=f.bbox[1]/h*100+'%';
+  el.style.width=(f.bbox[2]-f.bbox[0])/w*100+'%';el.style.height=(f.bbox[3]-f.bbox[1])/h*100+'%';
+  el.innerHTML=f.name?`<span class=lbl>${esc(f.name)} · ${Math.round(f.sim*100)}%</span>`
+                     :`<span class=lbl style="background:#000000c0">${Math.round(f.score*100)}%</span>`;
+  el.onclick=()=>openDlg(i);box.appendChild(el)});}
+
+/* ---------- диалог зачисления ---------- */
+function personOptions(sel,keep){sel.innerHTML='<option value="">— выберите человека —';
+ for(const p of PERSONS){const o=document.createElement('option');o.value=p.id;o.textContent=p.name+' ('+p.faces+')';sel.appendChild(o)}}
+function openDlg(i){const f=FACES[i];$('dlgTitle').textContent=f.name?('Возможно, это '+f.name):'Неизвестное лицо';
+ let info='уверенность детекции '+Math.round(f.score*100)+'%';
+ if(f.person_id)info+=' · совпадение '+Math.round(f.sim*100)+'%';
+ $('dlgInfo').textContent=info;
+ personOptions($('dlgPerson'));
+ if(f.person_id)$('dlgPerson').value=f.person_id;
+ $('dlgName').value='';$('dlgWrap').style.display='flex';$('dlgWrap')._i=i}
+$('dlgCancel').onclick=()=>$('dlgWrap').style.display='none';
+$('dlgCreate').onclick=async()=>{const n=$('dlgName').value.trim();if(!n)return toast('введите имя');
+ try{const r=await post('/faces/api/persons',{name:n});await loadPersons();
+  $('dlgPerson').value=r.id;toast('человек создан')}catch(e){toast(e.message)}};
+$('dlgOk').onclick=async()=>{const i=$('dlgWrap')._i;
+ const pid=$('dlgPerson').value?parseInt($('dlgPerson').value):null;
+ const name=$('dlgName').value.trim()||null;
+ if(!pid&&!name)return toast('выберите человека или введите имя');
+ try{const r=await post('/faces/api/enroll',{shot:curShot.id,face_idx:i,person_id:pid,name:name});
+  toast(r.person_id?('зачислено в базу, лицо №'+r.face_id):'ошибка');
+  $('dlgWrap').style.display='none';await loadPersons();doDetect()}catch(e){toast(e.message)}};
+
+/* ---------- люди / импорт / мониторинг ---------- */
+async function loadPersons(){
+ try{PERSONS=await j('/faces/api/persons')}catch(e){PERSONS=[]}
+ const el=$('persons');el.innerHTML='';
+ for(const p of PERSONS){const d=document.createElement('div');d.className='person';
+  d.innerHTML=(p.thumb?`<img src="/faces${p.thumb}">`:'<img>')+`<span>${esc(p.name)}</span><span style="color:var(--dim)">· ${p.faces}</span>`;
+  el.appendChild(d)}
+ personOptions($('impPerson'))}
+$('bAddPerson').onclick=async()=>{const n=$('newName').value.trim();if(!n)return;
+ try{await post('/faces/api/persons',{name:n});$('newName').value='';await loadPersons();toast('добавлен')}catch(e){toast(e.message)}};
+$('bImport').onclick=async()=>{const pid=$('impPerson').value;
+ const f=$('impFile').files[0];if(!pid)return toast('выберите человека');if(!f)return toast('выберите фото');
+ const b64=await new Promise(res=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.readAsDataURL(f)});
+ try{toast('анализ фото…');const r=await post('/faces/api/persons/'+pid+'/photo',{img_b64:b64});
+  if(r.error)throw new Error(r.error);
+  toast('лицо добавлено ('+r.face_id+')');await loadPersons()}catch(e){toast(e.message)}};
+async function loadMonCfg(){
+ try{const cfg=await j('/faces/api/config');const el=$('monCfg');el.innerHTML='';
+  for(const c of CAMS){const l=document.createElement('label');
+   const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!cfg[c.id];
+   cb.onchange=async()=>{await post('/faces/api/config',{cam:c.id,monitor:cb.checked});
+    toast((cb.checked?'мониторинг ':'')(c.name)+(cb.checked?'включён':'выключен'))};
+   l.appendChild(cb);l.appendChild(document.createTextNode(' '+c.name));el.appendChild(l)}}
+ catch(e){}}
+
+/* ---------- старт ---------- */
+(async()=>{CAMS=await j('/api/state');
  if(!CAMS.length){note.textContent='нет камер в списке';return}
- cur=CAMS[0];renderCams();renderDays();goLive()})();
+ cur=CAMS[0];renderCams();renderDays();goLive();
+ if(location.hash=='#faces')setTab('f')})();
+window.addEventListener('resize',()=>{if(annoOn&&curShot)doDetect()});
 </script></body></html>"""
 PAGE = PAGE.replace("__HOME_LABEL__", HOME_LABEL)
+
+def faces_proxy(path, query, method="GET", body=None, ctype=None):
+    url = FACESD + "/" + path + (("?" + query) if query else "")
+    req = urllib.request.Request(url, data=body, method=method)
+    if ctype:
+        req.add_header("Content-Type", ctype)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, r.read(), r.headers.get("Content-Type") or "application/octet-stream"
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers.get("Content-Type") or "application/json"
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -225,7 +460,6 @@ class H(BaseHTTPRequestHandler):
     def _file(self, path, disposition=None):
         full = os.path.join(VIDEO_DIR, os.path.basename(path))
         if not os.path.isfile(full):
-            # сырые UTF-8 байты в URL приходят как latin-1 — разворачиваем обратно
             alt = path.encode("latin-1", "ignore").decode("utf-8", "ignore")
             full = os.path.join(VIDEO_DIR, os.path.basename(alt))
             if not os.path.isfile(full):
@@ -256,6 +490,26 @@ class H(BaseHTTPRequestHandler):
             if self.command != "HEAD": self.wfile.write(data)
         else:
             self._send(200, data, "video/mp2t", extra)
+    def _faces_sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            r = urllib.request.urlopen(FACESD + "/api/monitor/sse", timeout=600)
+            while True:
+                chunk = r.read(4096)
+                if not chunk: break
+                self.wfile.write(chunk); self.wfile.flush()
+        except Exception:
+            pass
+    def _proxy(self, sub, method, body=None, ctype=None):
+        u = urllib.parse.urlparse(self.path)
+        if sub == "sse":
+            return self._faces_sse()
+        status, data, ct = faces_proxy(sub, u.query, method, body, ctype)
+        self._send(status, data, ct)
     def do_HEAD(self): self.do_GET()
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -285,11 +539,18 @@ class H(BaseHTTPRequestHandler):
                        "application/vnd.apple.mpegurl")
         elif u.path.startswith("/media/"):
             self._file(urllib.parse.unquote(u.path[len("/media/"):]))
-        elif u.path == "/download":
-            self._file(urllib.parse.unquote(q.get("f", [""])[0]),
-                       'attachment; filename="archive.ts"')
+        elif u.path.startswith("/faces/"):
+            self._proxy(urllib.parse.unquote(u.path[len("/faces/"):]), "GET")
         else:
             self._send(404, "404", "text/plain")
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        if not u.path.startswith("/faces/"):
+            return self._send(404, "404", "text/plain")
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b"{}"
+        self._proxy(urllib.parse.unquote(u.path[len("/faces/"):]), "POST",
+                    body, self.headers.get("Content-Type") or "application/json")
 
 def main():
     threading.stack_size(256 * 1024)

@@ -1,0 +1,9 @@
+[Unit]
+Description=OH24: бэкап базы лиц на NAS
+
+[Service]
+Type=oneshot
+ExecStart=/srv/cams/faces_backup.sh
+User=orangepi
+Nice=19
+IOSchedulingClass=idle

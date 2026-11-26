@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""facesd — демон распознавания лиц на NPU RK3588 (OrangePi).
+
+Порт 8091 (только localhost; наружу выходит через прокси oh24-viewer).
+Данные: SQLite + JPEG в /srv/cams/faces (eMMC, быстрая запись),
+ночной бэкап на NAS (oh24-faces-backup.timer).
+
+Эндпоинты:
+  GET  /api/health
+  GET  /api/shots                      — хронология скриншотов
+  POST /api/snapshot {mode:live|seg, cam, seg?, offset?} — ffmpeg-кадр макс. качества
+  GET  /shot/<id>.jpg                  — сам снимок
+  POST /api/detect {shot:<id> | img_b64} — лица + матчинг (person/sim или null)
+  POST /api/enroll {shot|img_b64, face_idx, person_id?, name?} — добавить лицо в базу
+  GET  /api/persons                    — список людей (+миниатюры)
+  POST /api/persons {name}             — создать человека
+  POST /api/persons/<id>/delete        — удалить человека (лица становятся неизвестными)
+  POST /api/persons/<id>/photo {img_b64} — импорт своего фото → лицо в базу
+  POST /api/faces/<id>/move {person_id}  — перевести лицо (исправление ошибок)
+  GET  /api/config / POST /api/config {cam, monitor} — мониторинг по камерам
+  GET  /api/monitor/sse                — SSE-поток найденных лиц на live-камерах
+"""
+import base64, json, os, re, sqlite3, subprocess, sys, threading, time, urllib.parse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def load_env():
+    p = os.environ.get("FACESD_ENV", "/srv/cams/faces.env")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+load_env()
+
+PORT = int(os.environ.get("FACESD_PORT", "8091"))
+FACES_DIR = os.environ.get("FACES_DIR", "/srv/cams/faces")
+VENDOR = os.environ.get("FACESD_VENDOR", "/home/orangepi/faces/vendor")
+ZOO = os.environ.get("FACESD_ZOO", "/home/orangepi/faces/model_zoo")
+PACK = os.environ.get("FACESD_PACK", "buffalo_sc")
+CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
+VIDEO_DIR = os.environ.get("OH24_VIDEO_DIR", "/srv/cams/video")
+NAS_DIR = os.environ.get("FACESD_NAS", "/srv/cams/backup/oh24-cams")
+DET_THRESH = float(os.environ.get("FACESD_DET_THRESH", "0.35"))
+MATCH_THRESH = float(os.environ.get("FACESD_MATCH_THRESH", "0.55"))
+MON_FPS = float(os.environ.get("FACESD_MON_FPS", "0.5"))   # кадров/сек на камеру
+DB = os.path.join(FACES_DIR, "faces.db")
+
+os.makedirs(FACES_DIR, exist_ok=True)
+sys.path.insert(0, VENDOR)
+import numpy as np, cv2  # noqa: E402
+from runtime.rknn_face_gallery_recognizer import (  # noqa: E402
+    RknnScrfdDetector, RknnArcFaceRecognizer, norm_crop)
+from runtime.rknn_model_zoo import resolve_rknn_model_pack  # noqa: E402
+from runtime.gallery_utils import similarity_score  # noqa: E402
+
+_lock = threading.Lock()   # NPU-инференс сериализуем
+_pack = resolve_rknn_model_pack(model_pack=PACK, model_zoo_root=ZOO)
+detector = RknnScrfdDetector(_pack["detector_path"], metadata=_pack["detector_meta"])
+detector.det_thresh = DET_THRESH
+recognizer = RknnArcFaceRecognizer(_pack["recognizer_path"], metadata=_pack["recognizer_meta"])
+EMB_SIZE = recognizer.input_size[0] if hasattr(recognizer, "input_size") else 112
+
+# ---------- БД ----------
+def db():
+    c = sqlite3.connect(DB, timeout=10)
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+with _lock, db() as c:
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS persons(id INTEGER PRIMARY KEY, name TEXT NOT NULL, created TEXT);
+    CREATE TABLE IF NOT EXISTS shots(id INTEGER PRIMARY KEY, cam TEXT, ts TEXT, file TEXT);
+    CREATE TABLE IF NOT EXISTS faces(id INTEGER PRIMARY KEY, person_id INTEGER, shot_id INTEGER,
+                                     bbox TEXT, emb BLOB, score REAL, ts TEXT);
+    CREATE TABLE IF NOT EXISTS config(cam TEXT PRIMARY KEY, monitor INTEGER DEFAULT 0);
+    """)
+
+_gallery = {"mat": None, "labels": None, "ver": -1}
+def gallery():
+    with db() as c:
+        ver = c.execute("SELECT COUNT(*)||'-'||MAX(COALESCE(id,0)) FROM faces WHERE person_id IS NOT NULL").fetchone()[0]
+    if _gallery["ver"] == ver:
+        return _gallery["mat"], _gallery["labels"]
+    mats, labels = [], []
+    with db() as c:
+        for pid, blob in c.execute("SELECT person_id, emb FROM faces WHERE person_id IS NOT NULL"):
+            mats.append(np.frombuffer(blob, dtype=np.float32)); labels.append(pid)
+    _gallery.update(mat=(np.vstack(mats) if mats else None), labels=labels, ver=ver)
+    return _gallery["mat"], _gallery["labels"]
+
+def match_emb(emb):
+    mat, labels = gallery()
+    if mat is None:
+        return None, 0.0
+    sims = np.array([similarity_score(emb, row) for row in mat])
+    i = int(sims.argmax())
+    if float(sims[i]) < MATCH_THRESH:
+        return None, float(sims[i])
+    return labels[i], float(sims[i])
+
+# ---------- лица ----------
+def detect_faces(img):
+    """-> [{bbox, score, kps, emb, person_id, name, sim}]"""
+    dets, kpss = detector.detect(img, max_num=20)
+    out = []
+    for i in range(dets.shape[0]):
+        try:
+            aligned = norm_crop(img, kpss[i], image_size=EMB_SIZE)
+            emb = recognizer.get_feat(aligned).flatten().astype(np.float32)
+        except Exception:
+            continue
+        pid, sim = match_emb(emb)
+        name = None
+        if pid is not None:
+            with db() as c:
+                row = c.execute("SELECT name FROM persons WHERE id=?", (pid,)).fetchone()
+            name = row[0] if row else None
+        out.append({"bbox": [int(x) for x in dets[i][:4]], "score": round(float(dets[i][4]), 3),
+                    "emb": emb, "person_id": pid, "name": name, "sim": round(sim, 3)})
+    return out
+
+def _emb_blob(emb): return emb.astype(np.float32).tobytes()
+
+def load_shot_image(shot_id):
+    with db() as c:
+        row = c.execute("SELECT file FROM shots WHERE id=?", (shot_id,)).fetchone()
+    if not row: return None
+    return cv2.imdecode(np.fromfile(row[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+
+def save_person_photo(pid, emb, crop_img, shot_id, bbox, score):
+    pdir = os.path.join(FACES_DIR, "persons", str(pid)); os.makedirs(pdir, exist_ok=True)
+    with db() as c:
+        n = c.execute("SELECT COUNT(*) FROM faces WHERE person_id=?", (pid,)).fetchone()[0]
+    path = os.path.join(pdir, f"face_{int(time.time())}_{n}.jpg")
+    ok, buf = cv2.imencode(".jpg", crop_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok: return None
+    buf.tofile(path)
+    with db() as c:
+        c.execute("INSERT INTO faces(person_id, shot_id, bbox, emb, score, ts) VALUES(?,?,?,?,?,?)",
+                  (pid, shot_id, json.dumps(bbox), _emb_blob(emb), score,
+                   datetime.now().isoformat(timespec="seconds")))
+        return c.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+def enroll_from(img, face_idx, person_id, name, shot_id, faces=None):
+    faces = faces or detect_faces(img)
+    if face_idx >= len(faces): return {"error": "face_idx вне диапазона"}
+    f = faces[face_idx]
+    x1, y1, x2, y2 = f["bbox"]
+    h, w = img.shape[:2]
+    crop = img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+    if person_id is None and name:
+        with db() as c:
+            c.execute("INSERT INTO persons(name, created) VALUES(?,?)",
+                      (name, datetime.now().isoformat(timespec="seconds")))
+            person_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    fid = save_person_photo(person_id, f["emb"], crop, shot_id, f["bbox"], f["score"])
+    return {"face_id": fid, "person_id": person_id, "sim": f["sim"]}
+
+# ---------- скриншоты ----------
+def _cams():
+    out = {}
+    try:
+        for line in open(CAMLIST, encoding="utf-8"):
+            line = line.strip()
+            if not line or line.startswith("#"): continue
+            p = line.split("|")
+            if len(p) >= 4: out[p[1]] = {"name": p[2], "live": "|".join(p[3:])}
+    except FileNotFoundError: pass
+    return out
+
+def grab_frame(source, dest):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-rw_timeout", "15000000", "-i", source,
+                        "-frames:v", "1", "-q:v", "2", dest], capture_output=True, timeout=60)
+    return r.returncode == 0 and os.path.getsize(dest) > 0
+
+def resolve_seg(seg):
+    """сегмент ищем сначала на карте, потом на NAS (по дата-папкам)."""
+    p = os.path.join(VIDEO_DIR, seg)
+    if os.path.isfile(p): return p
+    for d in sorted(os.listdir(NAS_DIR), reverse=True) if os.path.isdir(NAS_DIR) else []:
+        p = os.path.join(NAS_DIR, d, seg)
+        if os.path.isfile(p): return p
+    return None
+
+def take_snapshot(body):
+    cam = str(body.get("cam", ""))
+    cams = _cams()
+    if cam not in cams: return {"error": f"неизвестная камера {cam}"}
+    ts = datetime.now()
+    sdir = os.path.join(FACES_DIR, "shots", ts.strftime("%Y-%m-%d")); os.makedirs(sdir, exist_ok=True)
+    path = os.path.join(sdir, f"{ts.strftime('%H%M%S')}_{int(ts.microsecond/1000):03d}_{cam}.jpg")
+    if body.get("mode") == "seg":
+        seg = resolve_seg(str(body.get("seg", "")))
+        if not seg: return {"error": "сегмент не найден (ни на карте, ни на NAS)"}
+        off = float(body.get("offset", 0))
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", str(off), "-i", seg, "-frames:v", "1", "-q:v", "2", path],
+                           capture_output=True, timeout=60)
+        ok = r.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 0
+    else:
+        ok = grab_frame(cams[cam]["live"], path)
+    if not ok:
+        try: os.unlink(path)
+        except OSError: pass
+        return {"error": "не удалось извлечь кадр"}
+    with db() as c:
+        c.execute("INSERT INTO shots(cam, ts, file) VALUES(?,?,?)",
+                  (cam, ts.isoformat(timespec="seconds"), path))
+        sid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+    return {"id": sid, "cam": cam, "cam_name": cams[cam]["name"],
+            "ts": ts.isoformat(timespec="seconds"), "url": f"/shot/{sid}.jpg"}
+
+# ---------- мониторинг (SSE) ----------
+def monitor_enabled():
+    with db() as c:
+        rows = c.execute("SELECT cam, monitor FROM config WHERE monitor=1").fetchall()
+    cams = {r[0] for r in rows}
+    if not rows:  # значение по умолчанию: лифтовые камеры
+        cams = {cid for cid, m in _cams().items() if "лифт" in m["name"].lower()}
+    return cams
+
+_sse_clients = []
+def monitor_loop():
+    """Один поток: по очереди по включённым камерам берёт live-кадр, ищет лица,
+    рассылает клиентам SSE. Интервал на камеру = 1/MON_FPS."""
+    while True:
+        cams = monitor_enabled()
+        meta_all = _cams()
+        if not cams:
+            time.sleep(5); continue
+        for cid in list(cams):
+            meta = meta_all.get(cid)
+            if not meta: continue
+            t0 = time.time()
+            tmp = f"/tmp/mon_{cid}.jpg"
+            if grab_frame(meta["live"], tmp):
+                img = cv2.imread(tmp)
+                if img is not None:
+                    with _lock:
+                        faces = detect_faces(img)
+                    payload = {"cam": cid, "cam_name": meta["name"], "ts": time.time(),
+                               "w": img.shape[1], "h": img.shape[0],
+                               "faces": [{k: v for k, v in f.items() if k != "emb"} for f in faces]}
+                    for q in list(_sse_clients):
+                        try: q.append(payload)
+                        except Exception: pass
+            dt = time.time() - t0
+            time.sleep(max(0.2, 1.0 / MON_FPS - dt))
+
+threading.Thread(target=monitor_loop, daemon=True).start()
+
+# ---------- HTTP ----------
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _json(self, obj, code=200):
+        b = json.dumps(obj, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers(); self.wfile.write(b)
+    def _img(self, path):
+        if not path or not os.path.isfile(path):
+            return self._json({"error": "нет файла"}, 404)
+        data = open(path, "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers(); self.wfile.write(data)
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try: return json.loads(raw or b"{}")
+        except Exception: return {}
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
+        if u.path == "/api/health":
+            with _lock:
+                self._json({"ok": True, "pack": PACK, "det_thresh": DET_THRESH,
+                            "match_thresh": MATCH_THRESH, "faces": _face_count()})
+        elif u.path == "/api/shots":
+            with db() as c:
+                rows = c.execute("SELECT id, cam, ts FROM shots ORDER BY id DESC LIMIT 500").fetchall()
+            self._json([{"id": i, "cam": cm, "ts": t, "url": f"/shot/{i}.jpg"} for i, cm, t in rows])
+        elif m := re.fullmatch(r"/shot/(\d+)\.jpg", u.path):
+            with db() as c:
+                row = c.execute("SELECT file FROM shots WHERE id=?", (int(m.group(1)),)).fetchone()
+            self._img(row[0] if row else None)
+        elif u.path == "/api/persons":
+            with db() as c:
+                rows = c.execute("""SELECT p.id, p.name, COUNT(f.id) FROM persons p
+                                    LEFT JOIN faces f ON f.person_id=p.id GROUP BY p.id""").fetchall()
+            out = []
+            for pid, name, n in rows:
+                with db() as c2:
+                    frow = c2.execute("SELECT id FROM faces WHERE person_id=? ORDER BY id LIMIT 1", (pid,)).fetchone()
+                out.append({"id": pid, "name": name, "faces": n,
+                            "thumb": f"/thumb/{frow[0]}.jpg" if frow else None})
+            self._json(out)
+        elif m := re.fullmatch(r"/thumb/(\d+)\.jpg", u.path):
+            with db() as c:
+                row = c.execute("SELECT shot_id, bbox FROM faces WHERE id=?", (int(m.group(1)),)).fetchone()
+            if not row: return self._json({"error": "нет лица"}, 404)
+            img = load_shot_image(row[0]) if row[0] else None
+            if img is None: return self._json({"error": "нет кадра"}, 404)
+            x1, y1, x2, y2 = json.loads(row[1])
+            h, w = img.shape[:2]
+            crop = img[max(0, y1 - 10):min(h, y2 + 10), max(0, x1 - 10):min(w, x2 + 10)]
+            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ok: return self._json({"error": "код"}, 500)
+            data = buf.tobytes()
+            self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data))); self.end_headers()
+            self.wfile.write(data)
+        elif u.path == "/api/config":
+            with db() as c:
+                rows = c.execute("SELECT cam, monitor FROM config").fetchall()
+            cfg = dict(rows)
+            for cid, meta in _cams().items():
+                cfg.setdefault(cid, 1 if "лифт" in meta["name"].lower() else 0)
+            self._json(cfg)
+        elif u.path == "/api/monitor/sse":
+            self.serve_sse()
+        else:
+            self._json({"error": "404"}, 404)
+    def serve_sse(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        q = []
+        _sse_clients.append(q)
+        try:
+            while True:
+                if q:
+                    ev = q.pop(0)
+                    self.wfile.write(b"data: " + json.dumps(ev, ensure_ascii=False, default=str).encode() + b"\n\n")
+                else:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(1)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try: _sse_clients.remove(q)
+            except ValueError: pass
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path); b = self._body()
+        if u.path == "/api/snapshot":
+            self._json(take_snapshot(b))
+        elif u.path == "/api/detect":
+            faces = None
+            if b.get("shot"):
+                img = load_shot_image(int(b["shot"]))
+                if img is None: return self._json({"error": "нет скриншота"}, 404)
+            elif b.get("img_b64"):
+                img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
+            else:
+                return self._json({"error": "нужен shot или img_b64"}, 400)
+            with _lock:
+                faces = detect_faces(img)
+            self._json({"w": img.shape[1], "h": img.shape[0],
+                        "faces": [{k: v for k, v in f.items() if k != "emb"} for f in faces]})
+        elif u.path == "/api/enroll":
+            shot = b.get("shot"); img = None
+            if shot:
+                img = load_shot_image(int(shot))
+            elif b.get("img_b64"):
+                img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
+            if img is None: return self._json({"error": "нет изображения"}, 404)
+            with _lock:
+                faces = detect_faces(img)
+            r = enroll_from(img, int(b.get("face_idx", 0)), b.get("person_id"), b.get("name"),
+                            int(shot) if shot else None, faces=faces)
+            self._json(r)
+        elif u.path == "/api/persons":
+            name = str(b.get("name", "")).strip()
+            if not name: return self._json({"error": "имя обязательно"}, 400)
+            with db() as c:
+                c.execute("INSERT INTO persons(name, created) VALUES(?,?)",
+                          (name, datetime.now().isoformat(timespec="seconds")))
+                pid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+            self._json({"id": pid, "name": name})
+        elif m := re.fullmatch(r"/api/persons/(\d+)/delete", u.path):
+            pid = int(m.group(1))
+            with db() as c:
+                c.execute("UPDATE faces SET person_id=NULL WHERE person_id=?", (pid,))
+                c.execute("DELETE FROM persons WHERE id=?", (pid,))
+            self._json({"ok": True})
+        elif m := re.fullmatch(r"/api/persons/(\d+)/photo", u.path):
+            pid = int(m.group(1))
+            if not b.get("img_b64"): return self._json({"error": "нужен img_b64"}, 400)
+            img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
+            if img is None: return self._json({"error": "не картинка"}, 400)
+            with _lock:
+                faces = detect_faces(img)
+            if not faces: return self._json({"error": "лицо не найдено на фото"}, 422)
+            r = enroll_from(img, 0, pid, None, None, faces=faces)
+            self._json(r)
+        elif m := re.fullmatch(r"/api/faces/(\d+)/move", u.path):
+            fid = int(m.group(1)); pid = b.get("person_id")
+            with db() as c:
+                c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
+            self._json({"ok": True})
+        elif u.path == "/api/config":
+            cam = str(b.get("cam", "")); mon = 1 if b.get("monitor") else 0
+            with db() as c:
+                c.execute("INSERT INTO config(cam, monitor) VALUES(?,?) "
+                          "ON CONFLICT(cam) DO UPDATE SET monitor=excluded.monitor", (cam, mon))
+            self._json({"ok": True, "cam": cam, "monitor": mon})
+        else:
+            self._json({"error": "404"}, 404)
+
+def _face_count():
+    with db() as c:
+        return c.execute("SELECT COUNT(*) FROM faces").fetchone()[0]
+
+def main():
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    srv.daemon_threads = True
+    print(f"facesd на 127.0.0.1:{PORT}, пак {PACK}", flush=True)
+    srv.serve_forever()
+
+if __name__ == "__main__":
+    main()

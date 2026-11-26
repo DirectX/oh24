@@ -15,6 +15,13 @@ snapshots/
 
 # --- загружаемые бинари/зависимости ---
 pi/hls.min.js
+vendor/
+
+# --- базы данных ---
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
 
 # --- мусор ---
 hdir/
