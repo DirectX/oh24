@@ -280,8 +280,9 @@ function setTab(t){$('tabV').className=t=='v'?'on':'';$('tabF').className=t=='f'
 /* ---------- видео ---------- */
 function mkHls(live){if(hls){hls.destroy();hls=null}
  if(!Hls.isSupported()){note.textContent='hls.js не поддерживается';return null}
- const cfg={lowLatencyMode:false};
- if(live){cfg.liveSyncDurationCount=2;cfg.liveMaxLatencyDurationCount=6}
+ const cfg=live?{lowLatencyMode:false,liveSyncDurationCount:4,liveMaxLatencyDurationCount:10,maxBufferHole:2}
+               // архив вертикальных камер с дырами в PTS: перепрыгиваем дыры, а не встаём
+               :{lowLatencyMode:false,maxBufferHole:30,maxFragLookupWhenGap:30};
  hls=new Hls(cfg);hls.attachMedia(v);
  hls.on(Hls.Events.ERROR,(e,d)=>{if(!d.fatal)return;
    const fromBuf=hls&&hls.url&&hls.url.indexOf('/live/')===0;
@@ -541,7 +542,8 @@ class H(BaseHTTPRequestHandler):
         data = open(full, "rb").read()
         ct = ("application/vnd.apple.mpegurl" if full.endswith(".m3u8")
               else "video/mp2t")
-        cc = "no-cache" if full.endswith(".m3u8") else "max-age=3600"
+        # no-cache для всего: после рестарта рекордера имена seg_NNN переиспользуются
+        cc = "no-cache"
         self._send(200, data, ct, {"Cache-Control": cc})
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)

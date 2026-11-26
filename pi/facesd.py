@@ -166,7 +166,10 @@ def _cams():
             line = line.strip()
             if not line or line.startswith("#"): continue
             p = line.split("|")
-            if len(p) >= 4: out[p[1]] = {"name": p[2], "live": "|".join(p[3:])}
+            if len(p) >= 4:
+                name = p[2]
+                out[p[1]] = {"name": name, "live": "|".join(p[3:]),
+                             "prefix": name.replace(" ", "_")}
     except FileNotFoundError: pass
     return out
 
@@ -175,6 +178,20 @@ def grab_frame(source, dest):
                         "-rw_timeout", "15000000", "-i", source,
                         "-frames:v", "1", "-q:v", "2", dest], capture_output=True, timeout=60)
     return r.returncode == 0 and os.path.getsize(dest) > 0
+
+def grab_local_latest(prefix, dest):
+    """Кадр из свежих сегментов RAM-окна (без обращения к CDN!).
+    Берём 2 последних: самый новый может быть ещё дописан ffmpeg."""
+    d = os.path.join(os.environ.get("OH24_LIVE_DIR", "/dev/shm/live"), prefix)
+    try:
+        segs = sorted((f for f in os.listdir(d) if f.endswith(".ts")),
+                      key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
+    except FileNotFoundError:
+        return False
+    for f in segs[:2]:
+        if grab_frame(os.path.join(d, f), dest):
+            return True
+    return False
 
 def resolve_seg(seg):
     """сегмент ищем сначала на карте, потом на NAS (по дата-папкам)."""
@@ -201,7 +218,10 @@ def take_snapshot(body):
                            capture_output=True, timeout=60)
         ok = r.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 0
     else:
-        ok = grab_frame(cams[cam]["live"], path)
+        # live-скриншот тоже из RAM-окна: меньше CDN-потребителей, выше качество старта
+        ok = grab_local_latest(cams[cam]["prefix"], path)
+        if not ok:
+            ok = grab_frame(cams[cam]["live"], path)  # запасной вариант — CDN
     if not ok:
         try: os.unlink(path)
         except OSError: pass
@@ -236,7 +256,7 @@ def monitor_loop():
             if not meta: continue
             t0 = time.time()
             tmp = f"/tmp/mon_{cid}.jpg"
-            if grab_frame(meta["live"], tmp):
+            if grab_local_latest(meta["prefix"], tmp):
                 img = cv2.imread(tmp)
                 if img is not None:
                     with _lock:
