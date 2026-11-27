@@ -8,7 +8,7 @@
   * Архив: .m3u8-плейлисты генерируются на лету; транспорт отдаётся с Range.
   * Всё, что касается лиц, проксируется в facesd (127.0.0.1:8091) на /faces/*.
 """
-import json, os, re, threading, urllib.error, urllib.parse, urllib.request
+import json, os, re, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def load_env(path=None):
@@ -67,6 +67,16 @@ def state():
         c["days"] = sorted(days, reverse=True)
         if c["prefix"] in live_names:
             c["near"] = f"/live/{urllib.parse.quote(c['prefix'])}/index.m3u8"
+            # свежесть окна: оператор может заморозить источник (сегменты перестают
+            # обновляться) — тогда RAM-окно замирает и показывать его как «прямой эфир»
+            # нельзя; плеер уходит на CDN-фолбэк с пометкой.
+            try:
+                d0 = os.path.join(LIVE_DIR, c["prefix"])
+                newest = max((os.stat(os.path.join(d0, f)).st_mtime
+                              for f in os.listdir(d0) if f.endswith(".ts")), default=0)
+                c["near_age"] = int(time.time() - newest) if newest else -1
+            except OSError:
+                c["near_age"] = -1
     return cams
 
 def find_files(prefix, day):
@@ -293,7 +303,8 @@ function mkHls(live){if(hls){hls.destroy();hls=null}
  return hls}
 function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
  const d=document.createElement('div');d.className='cam'+(cur&&cur.id==c.id?' on':'');
- d.innerHTML=`<span>${esc(c.name)}</span>`+(c.days.length?'':`<span class=off>нет архива</span>`);
+ const stale=c.near&&(c.near_age<0||c.near_age>=45);
+ d.innerHTML=`<span>${esc(c.name)}</span>`+(stale?'<span class=off>окно замерло</span>':c.days.length?'':`<span class=off>нет архива</span>`);
  d.onclick=()=>{cur=c;renderCams();renderDays();goLive()};$('cams').appendChild(d)}}
 function renderDays(){$('day').innerHTML='';for(const d of cur.days){
  const o=document.createElement('option');o.value=o.textContent=d;$('day').appendChild(o)}renderSegs()}
@@ -313,9 +324,10 @@ function playUrl(u,label,md,seg){const h=mkHls(md=='live');if(!h)return;h.loadSo
  mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:''}
 function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f)}
 function goLive(){if(!cur)return;
- if(cur.near){playUrl(cur.near,cur.name+' — прямой эфир (свой буфер, ~8 с)','live');return}
- if(!cur.live){note.textContent='камера офлайн';return}
- playUrl(cur.live,cur.name+' — прямой эфир (CDN)','live')}
+ // окно живое (<45с) — свой буфер; устаревшее (оператор заморозил источник) — CDN
+ if(cur.near&&cur.near_age>=0&&cur.near_age<45){playUrl(cur.near,cur.name+' — прямой эфир (свой буфер, ~8 с)','live');return}
+ if(cur.live){playUrl(cur.live,cur.name+' — прямой эфир (CDN'+(cur.near?', окно замерло':'')+')','live');return}
+ note.textContent='камера офлайн'}
 $('bLive').onclick=goLive;
 $('bPlay').onclick=()=>playSeg($('seg').value,'сегмент '+$('seg').value);
 $('bDay').onclick=()=>playUrl(`/day.m3u8?cam=${cur.id}&day=${$('day').value}`,`весь день ${$('day').value}`,'day');
@@ -486,6 +498,11 @@ async function loadMonCfg(){
  if(!CAMS.length){note.textContent='нет камер в списке';return}
  cur=CAMS[0];renderCams();renderDays();goLive();
  if(location.hash=='#faces')setTab('f')})();
+// фон: перечитываем /api/state каждые 30с — near/near_age меняются (оператор может
+// заморозить источник, наше окно тогда замирает); текущее воспроизведение не трогаем
+setInterval(async()=>{try{
+ const s=await j('/api/state');if(!s.length)return;
+ CAMS=s;const id=cur&&cur.id;cur=CAMS.find(c=>c.id==id)||cur;renderCams()}catch(e){}},30000);
 window.addEventListener('resize',()=>{if(annoOn&&curShot)doDetect()});
 </script></body></html>"""
 PAGE = PAGE.replace("__HOME_LABEL__", HOME_LABEL)
