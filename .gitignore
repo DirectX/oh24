@@ -16,6 +16,7 @@ snapshots/
 # --- загружаемые бинари/зависимости ---
 pi/hls.min.js
 vendor/
+pi/src_cache/
 
 # --- базы данных ---
 *.db

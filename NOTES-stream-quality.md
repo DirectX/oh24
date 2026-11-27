@@ -36,3 +36,25 @@
 python3 scripts/hls_split.py "<M3U_URL с md5-токеном>" --count 32 --fps 25 --label lift-1-g
 ```
 URL берётся из `oh24.py live "<имя камеры>"` (токены статичны, см. cameras.local.json).
+
+## Итог 2026-11-27: freeze-ветка развёрнута (x264)
+- Лифты: `-vf fps=25` (заморозка последнего кадра) + libx264 ultrafast/main/bf0,
+  архив по-прежнему `-c copy` (оригинал для доказательств). Окна: 25.3 fps, 0 дыр ✅.
+- CPU: ~135–145% на лифт (софт-декод 1080x1920 доминирует). Приемлемо: 8 ядер,
+  суммарный load ~3 при 4 камерах.
+- rkmpp-путь отложен: сборка mpp успешна (jellyfin-mpp, /usr/local), но ffmpeg-rockchip
+  компилировать на Pi нельзя — 7 hard-reset'ов за день, все совпадают со сборкой
+  (просадка питания при пике CPU/RAM; даже -j1 nice 19 ронял на линковке ffmpeg_g).
+  Когда: либо после замены БП/кабеля, либо кросс-сборка ffmpeg на рабочей станции
+  (исходники: codeload tarball nyanmisaka/ffmpeg-rockchip; configure: --enable-rkmpp
+  --enable-libdrm --enable-gpl --enable-version3 --enable-nonfree --enable-gnutls
+  --disable-ffplay; PKG_CONFIG_PATH=/usr/local/lib/pkgconfig).
+  ВАЖНО: rk-сборка без --enable-gnutls НЕ умеет https — record2.sh выбирает её только
+  если бинарь проходит проверку `-encoders | grep h264_rkmpp` И работает с CDN-URL.
+- v4l2m2m (штатный ffmpeg 4.4.2): тупик — /dev/video-enc0 есть, но generic wrapper
+  «Could not find a valid device» (RK3588 VENC несовместим).
+- Очистка eMMC: −131 ГБ (75G rootless-docker/vfs-сироты, 25G HF-кэш, 24.6G models/gguf,
+  3.5G дубли форков LLM, кэши npm/pip/go/cargo). Диск: 46G free → 177G free (22% занято).
+  Остались: models/rk3588 (6.9G NPU-веса), miniforge3, rknn-toolkit2, whisper.cpp,
+  .rustup/go — пользователь решил не трогать.
+- fstab: commit=600 → commit=30 (потери при hard reset меньше).
