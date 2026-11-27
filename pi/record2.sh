@@ -45,7 +45,11 @@ case "$NAME" in
     else
       LIVE_CODEC="-c:v libx264 -preset ultrafast -tune zerolatency -profile:v main -crf 26 -bf 0 -g 50 -pix_fmt yuv420p"
     fi
-    LIVE_PRE="-vf fps=25 -af aresample=async=1:first_pts=0 -c:a aac -b:a 64k";;
+    # ВАЖНО min_hard_comp=0.100: без него aresample только «мягко» тянет аудио,
+    # и на потоках оператора с пропусками кадров аудио уходит вперёд видео на
+    # ~5с/мин (замер: +101.8с дрейфа за 20 мин работы). С жёсткой подгонкой —
+    # 0.3с (проверено на живом лифте). first_pts=0 выравнивает старт по видео.
+    LIVE_PRE="-vf fps=25 -af aresample=async=1:min_hard_comp=0.100:first_pts=0 -c:a aac -b:a 64k";;
   *)     LIVE_PRE=""; LIVE_CODEC="-c copy";;
 esac
 while :; do
