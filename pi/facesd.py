@@ -150,6 +150,43 @@ def detect_faces(img, min_face=None):
 
 def _emb_blob(emb): return emb.astype(np.float32).tobytes()
 
+IMG_MAX_DIM = 1920   # даунскейл импортируемых фото: детектор всё равно приводит к 640
+
+def decode_b64_image(s):
+    """b64 -> BGR с применением EXIF-orientation и даунскейлом <= IMG_MAX_DIM.
+
+    cv2.imdecode НЕ применяет ориентацию: телефонное фото портрета приходит
+    «лёжа», SCRFD его не находит — типовая жалоба «не видит людей». Ориентацию
+    применяем вручную через PIL (без пересборки EXIF), затем обратно в cv2."""
+    try:
+        raw = base64.b64decode(s)
+    except Exception:
+        return None
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    try:
+        from PIL import Image
+        im = Image.open(__import__("io").BytesIO(raw))
+        o = im.getexif().get(274, 1)
+        if o != 1:
+            if o == 2:   im = im.transpose(Image.FLIP_LEFT_RIGHT)
+            elif o == 3: im = im.rotate(180)
+            elif o == 4: im = im.transpose(Image.FLIP_TOP_BOTTOM)
+            elif o == 5: im = im.transpose(Image.FLIP_LEFT_RIGHT).rotate(90)
+            elif o == 6: im = im.rotate(270, expand=True)
+            elif o == 7: im = im.transpose(Image.FLIP_LEFT_RIGHT).rotate(270)
+            elif o == 8: im = im.rotate(90, expand=True)
+            img = cv2.cvtColor(np.asarray(im.convert("RGB")), cv2.COLOR_RGB2BGR)
+    except Exception:
+        pass  # нет PIL / битый EXIF — работаем с как есть
+    h, w = img.shape[:2]
+    m = max(h, w)
+    if m > IMG_MAX_DIM:                      # телефонные 12MP ни к чему, и тяжёлые для RAM
+        f = IMG_MAX_DIM / m
+        img = cv2.resize(img, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA)
+    return img
+
 def load_shot_image(shot_id):
     with db() as c:
         row = c.execute("SELECT file FROM shots WHERE id=?", (shot_id,)).fetchone()
@@ -179,7 +216,10 @@ def enroll_from(img, face_idx, person_id, name, shot_id, faces=None):
         return {"error": f"лицо слишком неуверенное ({f['score']:.2f} < {ENROLL_MIN_SCORE}) — выберите кадр получше"}
     x1, y1, x2, y2 = f["bbox"]
     h, w = img.shape[:2]
-    crop = img[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+    # поля 25% от размера лица: превью выглядит лицом, а не полоской глаз;
+    # эмбеддинг на это не влияет (он из norm_crop по keypoints, 112x112)
+    pad = int(0.25 * max(x2 - x1, y2 - y1))
+    crop = img[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
     if person_id is None and name:
         with db() as c:
             c.execute("INSERT INTO persons(name, created) VALUES(?,?)",
@@ -448,7 +488,8 @@ class H(BaseHTTPRequestHandler):
                 if base is not None:
                     x1, y1, x2, y2 = json.loads(bbox_s)
                     h, w = base.shape[:2]
-                    img = base[max(0, y1 - 10):min(h, y2 + 10), max(0, x1 - 10):min(w, x2 + 10)]
+                    pad = int(0.25 * max(x2 - x1, y2 - y1))
+                    img = base[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
             if img is None: return self._json({"error": "нет изображения"}, 404)
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if not ok: return self._json({"error": "код"}, 500)
@@ -499,7 +540,8 @@ class H(BaseHTTPRequestHandler):
                 img = load_shot_image(int(b["shot"]))
                 if img is None: return self._json({"error": "нет скриншота"}, 404)
             elif b.get("img_b64"):
-                img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
+                img = decode_b64_image(b["img_b64"])
+                if img is None: return self._json({"error": "не удалось прочитать фото (не jpeg/png?)"}, 400)
             else:
                 return self._json({"error": "нужен shot или img_b64"}, 400)
             with _lock:
@@ -512,10 +554,10 @@ class H(BaseHTTPRequestHandler):
             if shot:
                 img = load_shot_image(int(shot))
             elif b.get("img_b64"):
-                img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
+                img = decode_b64_image(b["img_b64"])
             if img is None: return self._json({"error": "нет изображения"}, 404)
             with _lock:
-                faces = detect_faces(img)
+                faces = detect_faces(img, min_face=0 if b.get("img_b64") else None)
             r = enroll_from(img, int(b.get("face_idx", 0)), b.get("person_id"), b.get("name"),
                             int(shot) if shot else None, faces=faces)
             self._json(r)
@@ -536,13 +578,26 @@ class H(BaseHTTPRequestHandler):
         elif m := re.fullmatch(r"/api/persons/(\d+)/photo", u.path):
             pid = int(m.group(1))
             if not b.get("img_b64"): return self._json({"error": "нужен img_b64"}, 400)
-            img = cv2.imdecode(np.frombuffer(base64.b64decode(b["img_b64"]), np.uint8), cv2.IMREAD_COLOR)
-            if img is None: return self._json({"error": "не картинка"}, 400)
+            img = decode_b64_image(b["img_b64"])
+            if img is None: return self._json({"error": "не удалось прочитать фото — поддерживается JPEG/PNG"}, 400)
+            ih, iw = img.shape[:2]
             with _lock:
                 # пользовательское фото: размер не фильтруем, только уверенность детектора
-                faces = [f for f in detect_faces(img, min_face=0) if f["score"] >= ENROLL_MIN_SCORE]
-            if not faces: return self._json({"error": "лицо не найдено или слишком мелкое/нечёткое"}, 422)
+                all_f = detect_faces(img, min_face=0)
+                faces = [f for f in all_f if f["score"] >= ENROLL_MIN_SCORE]
+            if not faces:
+                # диагностика вместо глухого «не видит людей»
+                if all_f:
+                    best = max(all_f, key=lambda f: f["score"])
+                    return self._json({"error": f"лицо найдено, но слишком неуверенное: "
+                                   f"{best['score']:.2f} < {ENROLL_MIN_SCORE} — нужен резкий кадр анфас, при хорошем свете"}, 422)
+                return self._json({"error": f"лицо не найдено (кадр {iw}x{ih}). Фото должно быть анфас, "
+                               "лицо крупно, без сильных теней и размытия. Если это телефонное фото — попробуйте "
+                               "сделать его заново (мы учитываем поворот EXIF)"}, 422)
+            # из годных выбираем САМОЕ БОЛЬШОЕ лицо (а не первое в списке)
+            faces.sort(key=lambda f: face_w(f["bbox"]), reverse=True)
             r = enroll_from(img, 0, pid, None, None, faces=faces)
+            r["picked"] = {"score": faces[0]["score"], "w": face_w(faces[0]["bbox"])}
             self._json(r)
         elif m := re.fullmatch(r"/api/faces/(\d+)/move", u.path):
             fid = int(m.group(1)); pid = b.get("person_id")

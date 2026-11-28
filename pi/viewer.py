@@ -176,6 +176,8 @@ font-size:11px;padding:2px 6px;border-radius:4px;white-space:nowrap}
 #fpanel .person{display:flex;align-items:center;gap:8px;padding:5px;border-radius:6px}
 #fpanel .person:hover{background:#242b33}
 #fpanel .person img{width:38px;height:38px;border-radius:6px;object-fit:cover;background:#333}
+#fpanel .person .noph{width:38px;height:38px;border-radius:6px;background:#232a32;flex-shrink:0;
+display:flex;align-items:center;justify-content:center;color:var(--dim);font-size:16px}
 #fpanel label{display:flex;gap:6px;align-items:center;padding:2px 0;cursor:pointer}
 #fpanel input[type=text],#fpanel select,#dlg select,#fpanel input[type=file]{
 background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;padding:5px 7px;font:inherit;max-width:100%}
@@ -473,7 +475,14 @@ async function loadPersons(){
  try{PERSONS=await j('/faces/api/persons')}catch(e){PERSONS=[]}
  const el=$('persons');el.innerHTML='';
  for(const p of PERSONS){const d=document.createElement('div');d.className='person';
-  d.innerHTML=(p.thumb?`<img src="/faces${p.thumb}">`:'<img>')+`<span>${esc(p.name)}</span><span style="color:var(--dim)">· ${p.faces}</span>`;
+  d.innerHTML=(p.thumb?`<img src="/faces${p.thumb}">`:'<span class=noph title="нет лиц — добавьте фото">?</span>')+
+   `<span>${esc(p.name)}</span><span style="color:var(--dim)">· ${p.faces}</span>`+
+   `<button class=del title="удалить человека" style="margin-left:auto;padding:2px 6px">✕</button>`;
+  d.querySelector('.del').onclick=async(ev)=>{ev.stopPropagation();
+   const msg=p.faces?('Удалить '+p.name+'? Лица отвяжутся, файлы останутся.')
+                    :(p.name+' без лиц. Удалить пустую запись?');
+   if(!confirm(msg))return;
+   try{await post('/faces/api/persons/'+p.id+'/delete',{});await loadPersons();toast('удалён')}catch(e){toast(e.message)}};
   el.appendChild(d)}
  personOptions($('impPerson'))}
 $('bAddPerson').onclick=async()=>{const n=$('newName').value.trim();if(!n)return;
