@@ -34,28 +34,24 @@ if [ -x /opt/rkffmpeg/bin/ffmpeg ] && /opt/rkffmpeg/bin/ffmpeg -hide_banner -enc
 fi
 case "$NAME" in
   Лифт*)
-    # декод программный (устойчив к битым GOP), энкод аппаратный (VENC RK3588).
+    # декод программный (устойчив к битым GOP), энкод аппаратный (VENC RK3588),
     # profile main + bf 0 -> максимальная совместимость с MSE/HLS (нет B-кадров,
     # нет переупорядочивания). rc_mode VBR: неподвижный лифт ~= 10 кбит/с.
-    # genpts/ignore_err — до -i: действуют на демуксер/декодер, copy-выход
-    # (архив) ими не трогается. -discardcorrupt НЕ добавляем: он отбрасывал
-    # бы пакеты и в архиве, портя оригинал для доказательств.
     if [ "$FF" = /opt/rkffmpeg/bin/ffmpeg ]; then
       LIVE_CODEC="-c:v h264_rkmpp -profile:v main -level 4.1 -bf 0 -rc_mode VBR -b:v 2000k -g 50"
     else
       LIVE_CODEC="-c:v libx264 -preset ultrafast -tune zerolatency -profile:v main -crf 26 -bf 0 -g 50 -pix_fmt yuv420p"
     fi
-    # A/V-синхронизация лифтов (собрано эмпирически на живых потоках):
-    #  • источник оператора: видео с дырами (пропуска кадров в покое), аудио
-    #    НЕПРЕРЫВНО и синхронно (смещение старта −0.10с, 0 дыр >1с) — fill аудио
-    #    не требуется, только удержание равновесия;
-    #  • async=1:min_hard_comp=0.100 — жёсткая подгонка аудио к видео (без неё
-    #    aresample «мягко» тянет и допускает расхождение до секунд);
-    #  • first_pts=0 УБРАН: на потоках с видео-дырами он конфликтует с async=1 —
-    #    старт аудио уезжал на +50с, спэн скакал 0→8.5с на 4-с сегмент. Без него
-    #    офсет +0.00с, Δспэн +0.01..0.03с (тест C, живая камера 2618).
-    LIVE_PRE="-vf fps=25 -af aresample=async=1:min_hard_comp=0.100 -c:a aac -b:a 64k";;
-  *)     LIVE_PRE=""; LIVE_CODEC="-c copy";;
+    # LIVE БЕЗ ЗВУКА (-an). Замеры 2026-11-28 06:35: при заморозке источника
+    # оператором видео добивается fps=25 ровно (199 к./4с), а аудио отстаёт и
+    # приходит неровно: соседние сегменты окна имели 0 / 123 / 439 / 350 аудио-
+    # пакетов на 4 секунды. Сегмент БЕЗ аудио в потоке, где остальные с аудио,
+    # валит MSE в stall — отсюда «очень долгая инициализация» в браузере.
+    # Звук целиком сохраняется в архиве (-c copy ниже): доказательства на месте,
+    # live-просмотр лифта без звука — осознанный размен на мгновенный старт.
+    LIVE_MAP="-map 0:v:0"
+    LIVE_PRE="-vf fps=25 -an";;
+  *)     LIVE_MAP="-map 0:v:0 -map 0:a:0?"; LIVE_PRE=""; LIVE_CODEC="-c copy";;
 esac
 while :; do
   rm -f "$RAM"/seg_*.ts "$RAM"/index.m3u8
@@ -83,7 +79,7 @@ while :; do
     -i "$URL" \
     -map 0:v:0 -map 0:a:0? -c copy -f segment -segment_time 600 -reset_timestamps 1 -strftime 1 \
       "$DIR/${SAFE}_%Y%m%d_%H%M%S.ts" \
-    -map 0:v:0 -map 0:a:0? $LIVE_PRE $LIVE_CODEC -f hls -hls_time 4 -hls_list_size 30 -hls_allow_cache 0 \
+    $LIVE_MAP $LIVE_PRE $LIVE_CODEC -f hls -hls_time 4 -hls_list_size 30 -hls_allow_cache 0 \
       -hls_flags delete_segments+independent_segments \
       -hls_segment_filename "$RAM/seg_%03d.ts" \
       "$RAM/index.m3u8" \

@@ -292,7 +292,7 @@ function setTab(t){$('tabV').className=t=='v'?'on':'';$('tabF').className=t=='f'
 /* ---------- видео ---------- */
 function mkHls(live){if(hls){hls.destroy();hls=null}
  if(!Hls.isSupported()){note.textContent='hls.js не поддерживается';return null}
- const cfg=live?{lowLatencyMode:false,liveSyncDurationCount:4,liveMaxLatencyDurationCount:10,maxBufferHole:2}
+ const cfg=live?{lowLatencyMode:false,liveSyncDurationCount:2,liveMaxLatencyDurationCount:6,maxBufferHole:2}
                // архив вертикальных камер с дырами в PTS: перепрыгиваем дыры, а не встаём
                :{lowLatencyMode:false,maxBufferHole:30,maxFragLookupWhenGap:30};
  hls=new Hls(cfg);hls.attachMedia(v);
