@@ -58,6 +58,7 @@ ENROLL_MIN_FACE = 28                                                 # px: ми�
 ENROLL_MIN_SCORE = 0.30
 MON_FPS = float(os.environ.get("FACESD_MON_FPS", "1.0"))  # детектов/сек на камеру (удачные кадры)
 SHARP_MIN = float(os.environ.get("FACESD_SHARP_MIN", "4.0"))  # дисперсия Лапласиана, «не размыто»
+DETS_KEEP_DAYS = int(os.environ.get("FACESD_DETS_KEEP", "60"))  # срок индекса детекций (видео — на NAS навсегда)
 DB = os.path.join(FACES_DIR, "faces.db")
 
 os.makedirs(FACES_DIR, exist_ok=True)
@@ -88,7 +89,27 @@ with _lock, db() as c:
     CREATE TABLE IF NOT EXISTS faces(id INTEGER PRIMARY KEY, person_id INTEGER, shot_id INTEGER,
                                      bbox TEXT, emb BLOB, score REAL, ts TEXT);
     CREATE TABLE IF NOT EXISTS config(cam TEXT PRIMARY KEY, monitor INTEGER DEFAULT 0);
+    -- Индекс детекций: одна строка = лицо в одну секунду (bin по wall-clock), как
+    -- просили. КЛЮЧ — wall (epoch-сек), не seg/off: имена сегментов RAM-окна
+    -- рециклируются, а wall связывает live и архивные 10-мин файлы (имя файла =
+    -- время старта, так что offset внутри файла = wall - start(файла)).
+    -- emb храним (512×fp16 = 1 КБ): перематчининг против нового списка лиц —
+    -- копейки на CPU, без NPU и без декодирования видео.
+    CREATE TABLE IF NOT EXISTS dets(id INTEGER PRIMARY KEY, cam TEXT, wall INTEGER,
+                                     tid INTEGER, bbox TEXT, score REAL, emb BLOB,
+                                     person_id INTEGER, src TEXT, w INTEGER, h INTEGER,
+                                     UNIQUE(cam, wall, tid));
+    CREATE INDEX IF NOT EXISTS idx_dets_cam_wall ON dets(cam, wall);
     """)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(dets)")]
+    if "id" in cols and "emb" not in cols:
+        # ранняя итерация без эмбеддингов — пересоздаём (данные наблюдений не критичны)
+        c.execute("DROP TABLE dets")
+        c.execute("""CREATE TABLE dets(id INTEGER PRIMARY KEY, cam TEXT, wall INTEGER,
+                                        tid INTEGER, bbox TEXT, score REAL, emb BLOB,
+                                        person_id INTEGER, src TEXT, w INTEGER, h INTEGER,
+                                        UNIQUE(cam, wall, tid))""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dets_cam_wall ON dets(cam, wall)")
     # миграция: путь к файлу для импортированных лиц (у старых строк NULL -> кроп из скриншота)
     cols = [r[1] for r in c.execute("PRAGMA table_info(faces)")]
     if "file" not in cols:
@@ -397,6 +418,81 @@ def associate(cam, faces):
         tr.pop(tid, None)
     return faces
 
+def store_dets(cid, wall, faces, src, w, h):
+    """Индекс детекций: лицо -> одна строка на 1-секундный bin (wall).
+    Эмбеддинги храним -> перечисление новых лиц не требует пересканирования видео."""
+    if not faces:
+        return 0
+    ts = int(wall)
+    n = 0
+    with db() as c:
+        for f in faces:
+            try:
+                cur = c.execute("""INSERT OR IGNORE INTO dets(cam, wall, tid, bbox, score, emb,
+                                                        person_id, src, w, h)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                          (cid, ts, f.get("tid"), json.dumps(f["bbox"]), f["score"],
+                           _emb_blob(f["emb"]), f.get("person_id"), src, w, h))
+                n += cur.rowcount
+            except Exception:
+                pass
+    return n
+
+def rematch_dets():
+    """Пересчитать person_id по сохранённым эмбеддингам против актуальной галереи.
+    Дёшево (CPU, без NPU): 512-D косинус на строку. Вызывается после зачисления
+    нового лица — поэтому «добавленные позже» люди начинают подсвечиваться
+    задним числом, без пересканирования видео."""
+    mat, labels = gallery()
+    if mat is None:
+        return 0
+    upd = 0
+    with db() as c:
+        rows = c.execute("SELECT id, emb FROM dets WHERE emb IS NOT NULL").fetchall()
+        for did, blob in rows:
+            emb = np.frombuffer(blob, dtype=np.float32)
+            pid, _sim = match_emb(emb)
+            c.execute("UPDATE dets SET person_id=? WHERE id=? AND IFNULL(person_id,-1)!=?",
+                      (pid, did, pid))
+            upd += c.execute("SELECT changes()").fetchone()[0]
+    return upd
+
+def _rematch_thread():
+    try:
+        n = rematch_dets()
+        print(f"rematch dets: обновлено {n}", flush=True)
+    except Exception as e:
+        print(f"rematch dets: {e}", flush=True)
+
+def prune_dets():
+    """Индекс растёт ~десятки строк/сутки; держим DETS_KEEP_DAYS (видео — на NAS)."""
+    with db() as c:
+        c.execute("DELETE FROM dets WHERE wall < ?", (int(time.time()) - DETS_KEEP_DAYS * 86400,))
+
+def dets_for(cid, day):
+    """Детекции за сутки как epoch-сек: клиент сопоставляет с архивным файлом
+    (имя файла = время старта, offset = wall - start)."""
+    out = []
+    with db() as c:
+        rows = c.execute("""SELECT wall, tid, bbox, score, person_id, src, w, h
+                            FROM dets WHERE cam=? AND wall>=? AND wall<? ORDER BY wall""",
+                         (cid, day[0], day[1])).fetchall()
+        for wall, tid, bbox, score, pid, src, w, h in rows:
+            name = None
+            if pid is not None:
+                r = c.execute("SELECT name FROM persons WHERE id=?", (pid,)).fetchone()
+                name = r[0] if r else None
+            out.append({"wall": wall, "tid": tid, "bbox": json.loads(bbox), "score": score,
+                        "person_id": pid, "name": name, "src": src, "w": w, "h": h})
+    return out
+
+def day_bounds(day_str):
+    """'2026-11-30' -> (epoch начала, epoch конца) в ЛОКАЛЬНОМ времени Pi
+    (имена сегментов тоже локальные — strftime в record2.sh)."""
+    d = datetime.strptime(day_str, "%Y-%m-%d")
+    a = int(d.timestamp())
+    return a, a + 86400
+
 def monitor_loop():
     """1 Гц: свежий ЗАКРЫТЫЙ сегмент из RAM-окна -> лучший по резкости кадр -> детект.
     Детект маркируется (sn, off) в координатах HLS-таймлайна: клиент рисует его
@@ -421,7 +517,10 @@ def monitor_loop():
                 with _lock:
                     faces = detect_faces(img)
                 associate(cid, faces)
-                payload = {"cam": cid, "cam_name": meta["name"], "wall": time.time(),
+                wall = time.time()
+                # индекс: face -> 1-сек bin по wall-clock (связывает live и архив)
+                store_dets(cid, wall, faces, "live", img.shape[1], img.shape[0])
+                payload = {"cam": cid, "cam_name": meta["name"], "wall": wall,
                            "seg": sn, "off": off, "dur": dur,
                            "sharp": round(sh, 1), "good": sh >= SHARP_MIN,
                            "w": img.shape[1], "h": img.shape[0],
@@ -432,6 +531,16 @@ def monitor_loop():
             time.sleep(max(0.2, 1.0 / MON_FPS - (time.time() - t0)))
 
 threading.Thread(target=monitor_loop, daemon=True).start()
+
+def _prune_loop():
+    """Индекс чистим раз в сутки; rematch при зачислении запускается по событию."""
+    time.sleep(60)
+    while True:
+        try: prune_dets()
+        except Exception: pass
+        time.sleep(86400)
+
+threading.Thread(target=_prune_loop, daemon=True).start()
 
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
@@ -506,6 +615,17 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "image/jpeg")
             self.send_header("Content-Length", str(len(data))); self.end_headers()
             self.wfile.write(data)
+        elif u.path == "/api/dets":
+            # GET /api/dets?cam=2614&day=2026-11-30 — индекс детекций за сутки
+            cid = (q.get("cam") or [""])[0]
+            day = (q.get("day") or [""])[0]
+            if not cid or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                return self._json({"error": "нужны cam и day=ГГГГ-ММ-ДД"}, 400)
+            try:
+                bounds = day_bounds(day)
+            except Exception:
+                return self._json({"error": "некорректная дата"}, 400)
+            self._json({"cam": cid, "day": day, "dets": dets_for(cid, bounds)})
         elif u.path == "/api/config":
             with db() as c:
                 rows = c.execute("SELECT cam, monitor FROM config").fetchall()
@@ -569,6 +689,8 @@ class H(BaseHTTPRequestHandler):
                 faces = detect_faces(img, min_face=0 if b.get("img_b64") else None)
             r = enroll_from(img, int(b.get("face_idx", 0)), b.get("person_id"), b.get("name"),
                             int(shot) if shot else None, faces=faces)
+            if r.get("person_id"):
+                threading.Thread(target=_rematch_thread, daemon=True).start()  # индекс подсвечивает новых задним числом
             self._json(r)
         elif u.path == "/api/persons":
             name = str(b.get("name", "")).strip()
@@ -583,6 +705,7 @@ class H(BaseHTTPRequestHandler):
             with db() as c:
                 c.execute("UPDATE faces SET person_id=NULL WHERE person_id=?", (pid,))
                 c.execute("DELETE FROM persons WHERE id=?", (pid,))
+            threading.Thread(target=_rematch_thread, daemon=True).start()
             self._json({"ok": True})
         elif m := re.fullmatch(r"/api/persons/(\d+)/photo", u.path):
             pid = int(m.group(1))
@@ -607,11 +730,13 @@ class H(BaseHTTPRequestHandler):
             faces.sort(key=lambda f: face_w(f["bbox"]), reverse=True)
             r = enroll_from(img, 0, pid, None, None, faces=faces)
             r["picked"] = {"score": faces[0]["score"], "w": face_w(faces[0]["bbox"])}
+            threading.Thread(target=_rematch_thread, daemon=True).start()
             self._json(r)
         elif m := re.fullmatch(r"/api/faces/(\d+)/move", u.path):
             fid = int(m.group(1)); pid = b.get("person_id")
             with db() as c:
                 c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
+            threading.Thread(target=_rematch_thread, daemon=True).start()
             self._json({"ok": True})
         elif u.path == "/api/config":
             cam = str(b.get("cam", "")); mon = 1 if b.get("monitor") else 0

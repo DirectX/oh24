@@ -323,7 +323,9 @@ async function renderSegs(){if(!cur)return;
   const o=document.createElement('option');o.value=f;o.textContent=`${hh}:${mm}`;$('seg').appendChild(o)}
  if(list.length)$('bDl').href='/media/'+encodeURIComponent(list[0][1])}
 function playUrl(u,label,md,seg){const h=mkHls(md=='live');if(!h)return;h.loadSource(u);h.startLoad();
- mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:''}
+ mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:'';
+ if(md!='live'&&liveOn){(async()=>{await loadArchDets();buildArchT()})()}
+ if(md=='live'&&liveOn)startSSE()}
 function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f);
  // кнопка ⬇ скачивает ТЕКУЩИЙ сегмент (была ошибка: всегда первый в списке)
  $('bDl').href='/media/'+encodeURIComponent(f)}
@@ -357,9 +359,50 @@ $('bSnap').onclick=async()=>{
    Видео отстаёт от live-края на ~8 с, поэтому детект приходит «в будущее»:
    рамка рисуется, когда видео доходит до t=frag.start+off, и плавно интерполируется
    между двумя соседними точками — эффект распознавания на каждом кадре из 25. */
-let TFACES={},TW=0,TH=0,rafId=null;
+let TFACES={},TW=0,TH=0,rafId=null,ARCH_DETS=null,ARCH_EPOCH=0;
 $('bLiveFaces').onclick=()=>{liveOn=!liveOn;$('bLiveFaces').className=liveOn?'on':'';
- if(liveOn)startSSE();else stopSSE()};
+ if(liveOn){if(mode=='live')startSSE();else buildArchT()}else{stopSSE();TFACES={};clearOv()}};
+/* архивный оверлей: индекс dets (wall=epoch-сек) -> t видео = wall - start(сегмента).
+   Имя сегмента Пр_ГГГГММДД_ЧЧММСС.ts даёт старт локально; reset_timestamps=1 => 0 на входе */
+function segEpoch(fname){
+ const m=/_(\\d{8})_(\\d{6})\\.ts$/.exec(fname);if(!m)return 0;
+ const d=m[1],t=m[2];
+ return new Date(+d.slice(0,4),+d.slice(4,6)-1,+d.slice(6,8),+t.slice(0,2),+t.slice(2,4),+t.slice(4,6)).getTime()/1000}
+async function loadArchDets(){
+ const key=cur&&cur.id+'/'+$('day').value;
+ if(ARCH_DETS&&ARCH_DETS.key===key)return;
+ if(!cur||!$('day').value){ARCH_DETS=null;return}
+ try{const d=await j(`/faces/api/dets?cam=${cur.id}&day=${$('day').value}`);
+  ARCH_DETS={key:key,dets:d.dets||[]}}
+ catch(e){ARCH_DETS={key:key,dets:[]}}}
+function buildArchT(){
+ const list=ARCH_DETS&&ARCH_DETS.dets;
+ if(!list||!list.length){note.textContent='индекс пуст за этот день';return}
+ TFACES={};
+ // карта сегментов: [startEpoch, accPlayerTime] — для day-плейлиста сегменты идут
+ // подряд по 600с; для одиночного seg acc=0
+ let segs;
+ if(mode=='day'&&dayList&&dayList.length)
+   segs=dayList.map(([t,f],i)=>[segEpoch(f), i*600]);
+ else if(curSeg) segs=[[segEpoch(curSeg),0]];
+ else return;
+ const lastStart=segs[segs.length-1][0], lastAcc=segs[segs.length-1][1];
+ for(const d of list){
+   let t=null;
+   for(let i=0;i<segs.length;i++){
+     const [fe,acc]=segs[i];
+     if(d.wall>=fe && d.wall<fe+600){t=acc+(d.wall-fe);break}
+   }
+   if(t===null){ // детек после последнего сегмента (окно архива отстаёт от индекса)
+     if(d.wall>=lastStart && d.wall<lastStart+600) t=lastAcc+(d.wall-lastStart);
+     else continue;}
+   if(t<0)continue;
+   const rec=TFACES[d.tid]||(TFACES[d.tid]={pts:[]});
+   rec.pts.push({t,x:d.bbox[0],y:d.bbox[1],w:d.bbox[2]-d.bbox[0],h:d.bbox[3]-d.bbox[1],
+    name:d.name,sim:null,pid:d.person_id,score:d.score});}
+ for(const tid in TFACES)TFACES[tid].pts.sort((a,b)=>a.t-b.t);
+ TW=list[0].w||0;TH=list[0].h||0;
+ note.textContent=`оверлей: ${list.length} детекций (индекс)`}
 function startSSE(){stopSSE();ES=new EventSource('/faces/sse');
  ES.onmessage=e=>feedT(JSON.parse(e.data));
  ES.onerror=()=>{/* авто-ретрай у EventSource */}}
@@ -384,12 +427,34 @@ function feedT(d){
 function ovLoop(){
  rafId=requestAnimationFrame(ovLoop);
  const c=$('ov'),ctx=c.getContext('2d');
- if(mode!='live'||!liveOn||!Object.keys(TFACES).length){
+ const arch=mode!='live';
+ if(!liveOn||!Object.keys(TFACES).length){
   if(c.width){c.width=0;c.height=0}return}
  c.width=TW;c.height=TH;ctx.clearRect(0,0,TW,TH);
- const vt=v.currentTime,now=performance.now()/1000;
+ const vt=v.currentTime;
  for(const tid in TFACES){
   const pts=TFACES[tid].pts;
+  if(!pts.length){if(!arch)delete TFACES[tid];continue}
+  if(arch){
+   // архив: НЕ мутируем pts (перемотка назад должна работать) — читаем окно
+   let a=null,b=null;
+   for(let i=0;i<pts.length;i++){if(pts[i].t<=vt){a=pts[i];b=pts[i+1]||null}else break}
+   if(!a||vt-a.t>8||vt<a.t-1)continue;   // вне окна отображения
+   let p=a;
+   if(b&&b.t>a.t){const al=Math.min(1,(vt-a.t)/(b.t-a.t));
+    p={x:a.x+(b.x-a.x)*al,y:a.y+(b.y-a.y)*al,w:a.w+(b.w-a.w)*al,h:a.h+(b.h-a.h)*al,
+       name:al<.5?a.name:b.name,pid:al<.5?a.pid:b.pid}}
+   const alpha=vt-a.t>6?Math.max(0,1-(vt-a.t-6)/2):1;
+   ctx.globalAlpha=alpha;
+   ctx.lineWidth=Math.max(2,TW/450);
+   ctx.strokeStyle=p.pid?'#3ddc84':'#ffffff';
+   ctx.strokeRect(p.x,p.y,p.w,p.h);
+   if(p.name){ctx.font=(TW/38)+'px system-ui';ctx.fillStyle='#0a5c30';
+    const lbl=p.name,wpx=ctx.measureText(lbl).width+8;
+    ctx.fillRect(p.x,p.y-TW/32,wpx,TW/32);
+    ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-TW/75)}
+   continue}
+  // live: прежнее поведение с очисткой
   // отбрасываем точки далеко в прошлом
   while(pts.length&&pts[0].t<vt-6)pts.shift();
   if(!pts.length){delete TFACES[tid];continue}
