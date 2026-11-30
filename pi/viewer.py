@@ -184,6 +184,11 @@ background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;p
 #fpanel button{background:#232a32;color:var(--txt);border:1px solid #333c46;border-radius:6px;
 padding:5px 9px;font:inherit;cursor:pointer}
 #fpanel button.pri{background:var(--acc);color:#04121f;border:0;font-weight:600}
+.corner #monBadge{cursor:pointer;font-size:11px;padding:4px 8px;border-radius:14px;
+background:#000000a0;color:#bbb;border:1px solid #ffffff30;white-space:nowrap;user-select:none}
+.corner #monBadge.on{color:#3ddc84;border-color:#3ddc8460}
+.corner #cam{display:inline-block;width:7px;height:7px;border-radius:50%;background:#3ddc84;
+margin-right:5px;vertical-align:middle}
 /* диалог */
 #dlgWrap{position:fixed;inset:0;background:#00000090;display:none;align-items:center;justify-content:center;z-index:50}
 #dlg{background:var(--pan);border:1px solid #333c46;border-radius:12px;padding:16px;min-width:300px;max-width:90vw}
@@ -231,7 +236,7 @@ color:#fff;padding:9px 16px;border-radius:9px;display:none;z-index:60;max-width:
   </div>
   <div id=wrap><div id=stage>
    <div id=vbox><video id=v controls autoplay muted playsinline></video><canvas id=ov></canvas></div>
-   <div class=corner><button id=bLiveFaces title="Подсветка лиц на live (если камера под мониторингом)">😀 лица</button></div>
+   <div class=corner><span id=monBadge title="Мониторинг ЭТОЙ камеры сервером (детекция лиц 1 Гц + индекс). Клик — вкл/выкл"></span><button id=bLiveFaces title="Показывать рамки лиц поверх видео (нужен серверный мониторинг камеры)">👁 рамки</button></div>
   </div><div id=segs></div></div>
   <div id=note></div>
  </div>
@@ -306,8 +311,10 @@ function mkHls(live){if(hls){hls.destroy();hls=null}
 function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
  const d=document.createElement('div');d.className='cam'+(cur&&cur.id==c.id?' on':'');
  const stale=c.near&&(c.near_age<0||c.near_age>=45);
- d.innerHTML=`<span>${esc(c.name)}</span>`+(stale?'<span class=off>окно замерло</span>':c.days.length?'':`<span class=off>нет архива</span>`);
- d.onclick=()=>{cur=c;renderCams();renderDays();goLive()};$('cams').appendChild(d)}}
+ // зелёная точка = серверный мониторинг камеры (детекция+индекс): состояние видно
+ // на каждой камере, а не только в другой вкладке
+ d.innerHTML=(monOf(c)?'<span id=cam></span>':'')+`<span>${esc(c.name)}</span>`+(stale?'<span class=off>окно замерло</span>':c.days.length?'':`<span class=off>нет архива</span>`);
+ d.onclick=()=>{cur=c;renderCams();renderDays();renderMonBadge();goLive()};$('cams').appendChild(d)}}
 function renderDays(){$('day').innerHTML='';for(const d of cur.days){
  const o=document.createElement('option');o.value=o.textContent=d;$('day').appendChild(o)}renderSegs()}
 async function renderSegs(){if(!cur)return;
@@ -360,8 +367,29 @@ $('bSnap').onclick=async()=>{
    рамка рисуется, когда видео доходит до t=frag.start+off, и плавно интерполируется
    между двумя соседними точками — эффект распознавания на каждом кадре из 25. */
 let TFACES={},TW=0,TH=0,rafId=null,ARCH_DETS=null,ARCH_EPOCH=0;
+// MONCFG: cam -> 1/0 (серверный мониторинг). Единый источник правды для бейджа
+// на видео, точек в сайдбаре и чекбоксов во вкладке Лица — состояние больше не
+// «теряется при переходе на другую камеру»: видно, мониторится ли ТЕКУЩАЯ камера,
+// и переключается прямо с видео.
+let MONCFG={};
+try{liveOn=localStorage.getItem('oh24_showframes')=='1'}catch(e){liveOn=false}
+function monOf(c){return c?(MONCFG[c.id]!=null?MONCFG[c.id]:(String(c.name).toLowerCase().indexOf('лифт')>=0?1:0)):0}
+function renderMonBadge(){
+ const b=$('monBadge');if(!b||!cur)return;
+ const on=!!monOf(cur);
+ b.textContent=on?'😀 мониторится':'😀 не мониторится';
+ b.className=on?'on':'';
+ b.onclick=async()=>{
+  const nv=!monOf(cur);
+  try{await post('/faces/api/config',{cam:cur.id,monitor:nv});MONCFG[cur.id]=nv?1:0;
+   renderMonBadge();renderCams();
+   toast((nv?'мониторинг ':'мониторинг ')+cur.name+(nv?' включён — детекция 1 Гц + индекс':' выключен'));
+   if(!nv){stopSSE();TFACES={};clearOv()}}
+  catch(e){toast('ошибка: '+e.message)}}}
 $('bLiveFaces').onclick=()=>{liveOn=!liveOn;$('bLiveFaces').className=liveOn?'on':'';
- if(liveOn){if(mode=='live')startSSE();else buildArchT()}else{stopSSE();TFACES={};clearOv()}};
+ try{localStorage.setItem('oh24_showframes',liveOn?'1':'0')}catch(e){}
+ if(liveOn){if(mode=='live'){if(cur&&monOf(cur))startSSE();else note.textContent='камера не под мониторингом — включите 😀 слева от этой кнопки'}else buildArchT()}
+ else{stopSSE();TFACES={};clearOv()}};
 /* архивный оверлей: индекс dets (wall=epoch-сек) -> t видео = wall - start(сегмента).
    Имя сегмента Пр_ГГГГММДД_ЧЧММСС.ts даёт старт локально; reset_timestamps=1 => 0 на входе */
 function segEpoch(fname){
@@ -561,18 +589,25 @@ $('bImport').onclick=async()=>{const pid=$('impPerson').value;
   if(r.error)throw new Error(r.error);
   toast('лицо добавлено ('+r.face_id+')');await loadPersons()}catch(e){toast(e.message)}};
 async function loadMonCfg(){
- try{const cfg=await j('/faces/api/config');const el=$('monCfg');el.innerHTML='';
-  for(const c of CAMS){const l=document.createElement('label');
-   const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!cfg[c.id];
-   cb.onchange=async()=>{await post('/faces/api/config',{cam:c.id,monitor:cb.checked});
-    toast((cb.checked?'мониторинг ':'')(c.name)+(cb.checked?'включён':'выключен'))};
-   l.appendChild(cb);l.appendChild(document.createTextNode(' '+c.name));el.appendChild(l)}}
- catch(e){}}
+ try{MONCFG=await j('/faces/api/config')}catch(e){MONCFG={}}
+ renderMonBadge();renderCams();
+ const el=$('monCfg');if(!el)return;el.innerHTML='';
+ for(const c of CAMS){const l=document.createElement('label');
+  const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!monOf(c);
+  cb.onchange=async()=>{try{await post('/faces/api/config',{cam:c.id,monitor:cb.checked});
+   MONCFG[c.id]=cb.checked?1:0;renderMonBadge();renderCams();
+   toast(c.name+(cb.checked?' — мониторинг включён':' — мониторинг выключен'))}
+   catch(e){toast(e.message)}};
+  l.appendChild(cb);l.appendChild(document.createTextNode(' '+c.name));el.appendChild(l)}}
 
 /* ---------- старт ---------- */
 (async()=>{CAMS=await j('/api/state');
  if(!CAMS.length){note.textContent='нет камер в списке';return}
- cur=CAMS[0];renderCams();renderDays();goLive();
+ try{MONCFG=await j('/faces/api/config')}catch(e){MONCFG={}}
+ cur=CAMS[0];renderCams();renderDays();renderMonBadge();goLive();
+ // восстановление показа рамок после F5 (liveOn из localStorage)
+ if(liveOn){$('bLiveFaces').className='on';
+  if(mode=='live'&&cur&&monOf(cur))startSSE();else if(mode!='live')buildArchT()}
  if(location.hash=='#faces')setTab('f')})();
 // фон: перечитываем /api/state каждые 30с — near/near_age меняются (оператор может
 // заморозить источник, наше окно тогда замирает); текущее воспроизведение не трогаем
