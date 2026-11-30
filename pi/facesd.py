@@ -42,11 +42,20 @@ PACK = os.environ.get("FACESD_PACK", "buffalo_sc")
 CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 VIDEO_DIR = os.environ.get("OH24_VIDEO_DIR", "/srv/cams/video")
 NAS_DIR = os.environ.get("FACESD_NAS", "/srv/cams/backup/oh24-cams")
-DET_THRESH = float(os.environ.get("FACESD_DET_THRESH", "0.35"))
+# 0.15, НЕ 0.35: замеры 2026-11-29 на реальных кадрах — buffalo_sc на CCTV-дистанции
+# даёт настоящие лица с confidence 0.15..0.41 (улица 12: ширины 32..41px; shot 8:
+# 104px score 0.81 распознан «Борода 100%»). Порог 0.35 резал ВСЁ — система часами
+# отдавала 0 рамок при реально ходящих людях. Ложные срабатывания ловит MATCH_THRESH
+# 0.70 на уровне эмбеддингов, а не детектор.
+DET_THRESH = float(os.environ.get("FACESD_DET_THRESH", "0.15"))
 MATCH_THRESH = float(os.environ.get("FACESD_MATCH_THRESH", "0.70"))  # ~cos 0.40 в шкале similarity_score
 MIN_FACE = int(os.environ.get("FACESD_MIN_FACE", "20"))              # px: отсев шумных рамок на кадрах камер
 ENROLL_MIN_FACE = 28                                                 # px: мин. качество лица для галереи
-ENROLL_MIN_SCORE = 0.45
+# 0.30 (было 0.45): с DET_THRESH=0.15 типичный скор лица на улице 0.16..0.41 —
+# гейт 0.45 отбраковывал бы почти всё зачисление с камер. 0.30 = компромисс:
+# мусор (<0.15) не проходит, реальные лица проходят; худшие эмбеддинги видны
+# по низкому sim в оверлее и перезаписываются лучшим кадром.
+ENROLL_MIN_SCORE = 0.30
 MON_FPS = float(os.environ.get("FACESD_MON_FPS", "1.0"))  # детектов/сек на камеру (удачные кадры)
 SHARP_MIN = float(os.environ.get("FACESD_SHARP_MIN", "4.0"))  # дисперсия Лапласиана, «не размыто»
 DB = os.path.join(FACES_DIR, "faces.db")

@@ -324,7 +324,9 @@ async function renderSegs(){if(!cur)return;
  if(list.length)$('bDl').href='/media/'+encodeURIComponent(list[0][1])}
 function playUrl(u,label,md,seg){const h=mkHls(md=='live');if(!h)return;h.loadSource(u);h.startLoad();
  mode=md;curSeg=seg||null;note.textContent=label?'▷ '+label:''}
-function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f)}
+function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f);
+ // кнопка ⬇ скачивает ТЕКУЩИЙ сегмент (была ошибка: всегда первый в списке)
+ $('bDl').href='/media/'+encodeURIComponent(f)}
 function goLive(){if(!cur)return;
  // окно живое (<45с) — свой буфер; устаревшее (оператор заморозил источник) — CDN
  if(cur.near&&cur.near_age>=0&&cur.near_age<45){playUrl(cur.near,cur.name+' — прямой эфир (свой буфер, ~8 с)','live');return}
