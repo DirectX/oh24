@@ -12,6 +12,13 @@ LOG(){ echo "$(date '+%F %T') $*" >> /srv/cams/logs/offload.log; }
 mountpoint -q /srv/cams/backup || { LOG "шара не примонтирована — пропуск"; exit 0; }
 mkdir -p "$DST"
 copied=0; skipped=0; failed=0; bytes=0
+# СОРТИРОВКА по mtime (старые первыми): find идёт по порядку inode, и тогда
+# дрейфующие файлы бэклога подтверждались на NAS последними — а clean.sh проход 2
+# при нехватке места удаляет именно старейшие неподтверждённые. Порядок должен совпадать.
+done_order() {
+  find "$SRC" -maxdepth 1 -type f -name '*.ts' ! -newermt "-${STALE_SEC} seconds" \
+    -printf '%T@ %p\n' 2>/dev/null | sort -n | cut -d' ' -f2-
+}
 while IFS= read -r f; do
   name=$(basename "$f")
   [ "${name%.part}" != "$name" ] && continue
@@ -23,11 +30,16 @@ while IFS= read -r f; do
   if [ -f "$tdir/$name" ] && [ "$(stat -c%s "$tdir/$name")" = "$sz" ]; then
     skipped=$((skipped+1)); continue
   fi
-  if cp -p "$f" "$tdir/$name.tmp" && [ "$(stat -c%s "$tdir/$name.tmp")" = "$sz" ]; then
-    mv -f "$tdir/$name.tmp" "$tdir/$name"
-    copied=$((copied+1)); bytes=$((bytes+sz))
-  else
-    rm -f "$tdir/$name.tmp"; LOG "сбой копирования: $name"; failed=$((failed+1))
-  fi
-done < <(find "$SRC" -maxdepth 1 -type f -name '*.ts' ! -newermt "-${STALE_SEC} seconds")
+  # retry: SMB-глитч (обрыв на автомонте/таймаут echo_interval) иначе оставил бы
+  # файл неподтверждённым навсегда — clean такие не удаляет
+  ok=0
+  for attempt in 1 2; do
+    if cp -p "$f" "$tdir/$name.tmp" && [ "$(stat -c%s "$tdir/$name.tmp")" = "$sz" ]; then
+      mv -f "$tdir/$name.tmp" "$tdir/$name"
+      copied=$((copied+1)); bytes=$((bytes+sz)); ok=1; break
+    fi
+    rm -f "$tdir/$name.tmp"; sleep 3
+  done
+  if [ "$ok" = 0 ]; then LOG "сбой копирования (2 попытки): $name"; failed=$((failed+1)); fi
+done < <(done_order)
 LOG "скопировано: $copied файлов ($((bytes/1048576)) МБ), уже было на NAS: $skipped, сбоев: $failed"
