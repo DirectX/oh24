@@ -13,7 +13,9 @@ set -u
 SRC=/srv/cams/video
 DST=/srv/cams/backup/oh24-cams
 STALE_SEC=900
-MAX_COPY=${MAX_COPY:-30}     # сколько НОВЫХ файлов за цикл (~750 МБ, 1–2 мин)
+MAX_COPY=${MAX_COPY:-60}     # сколько НОВЫХ файлов за цикл: 6 циклов/час × 60 ≈
+                             # 360 файлов/час (~9 ГБ) против 87/час записи — бэклог
+                             # 45 ГБ разгребается за ~6ч, дальше с двукратным запасом
 MAX_SCAN=${MAX_SCAN:-800}    # потолок кандидатов за цикл (защита от O(N) скана)
 LOG(){ echo "$(date '+%F %T') $*" >> /srv/cams/logs/offload.log; }
 mountpoint -q /srv/cams/backup || { LOG "шара не примонтирована — пропуск"; exit 0; }
