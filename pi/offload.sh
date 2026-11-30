@@ -6,7 +6,9 @@ set -u
 SRC=/srv/cams/video
 DST=/srv/cams/backup/oh24-cams
 STALE_SEC=900
-LOG(){ echo "$(date '+%F %T') $*"; }
+LOG(){ echo "$(date '+%F %T') $*" >> /srv/cams/logs/offload.log; }
+# (было: echo в stdout -> systemd-journal; на этом образе journal volatile
+#  (orangepi-ramlog) и стирается каждым ребутом — диагностика терялась)
 mountpoint -q /srv/cams/backup || { LOG "шара не примонтирована — пропуск"; exit 0; }
 mkdir -p "$DST"
 copied=0; skipped=0; failed=0; bytes=0
