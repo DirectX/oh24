@@ -21,6 +21,7 @@
   GET  /api/monitor/sse                — SSE-поток найденных лиц на live-камерах
 """
 import base64, json, os, re, sqlite3, subprocess, sys, threading, time, urllib.parse
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -77,10 +78,32 @@ recognizer = RknnArcFaceRecognizer(_pack["recognizer_path"], metadata=_pack["rec
 EMB_SIZE = recognizer.input_size[0] if hasattr(recognizer, "input_size") else 112
 
 # ---------- БД ----------
+@contextmanager
 def db():
+    """Одно соединение на операцию, ЗАКРЫВАЕМОЕ на выходе.
+
+    Прежний `with sqlite3.connect(...) as c` фиксировал транзакцию, но оставлял
+    соединение открытым — у facesd висело 5 fd, незакрытые читатели блокировали
+    чекпойнт, и faces.db-wal разросся до 4.1 МБ при самой БД 946 КБ.
+    PRAGMA:
+      journal_mode=WAL          — читатели (API-потоки) не блокируют писателя;
+      synchronous=NORMAL        — в WAL fsync'ится только WAL: целостность БД
+                                  не нарушается ни при каком сбое, теряются максимум
+                                  последние транзакции. На microSD с hard reset'ами
+                                  это ровно тот обмен, который нужен: FULL fsync'ит
+                                  каждый коммит (4 камеры × 1 Гц = износ карты).
+      cache_size=-16000 (16 МБ) — БД <100 МБ даже за 60 дней индекса; держим страницы
+                                  в RAM, чтение /api/dets и rematch без повторных read.
+      timeout=10 (busy_timeout) — уже в connect(); отдельная PRAGMA не нужна."""
     c = sqlite3.connect(DB, timeout=10)
-    c.execute("PRAGMA journal_mode=WAL")
-    return c
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA cache_size=-16000")
+        yield c
+        c.commit()
+    finally:
+        c.close()
 
 with _lock, db() as c:
     c.executescript("""
@@ -141,6 +164,20 @@ def gallery():
     _gallery.update(mat=(np.vstack(mats) if mats else None), labels=labels, ver=ver)
     return _gallery["mat"], _gallery["labels"]
 
+_names = {"map": {}, "ver": -1}
+def person_names():
+    """pid -> name, кэш по версии галереи (тот же счётчик строк/макс id в faces).
+    Раньше на КАЖДОЕ лицо открывалось отдельное соединение ради одного SELECT
+    имени — при 4 лицах/кадр × 1 Гц это 4 лишних fd в секунду."""
+    with db() as c:
+        ver = c.execute("SELECT COUNT(*)||'-'||MAX(COALESCE(id,0)) FROM persons").fetchone()[0]
+    if _names["ver"] == ver:
+        return _names["map"]
+    with db() as c:
+        m = {r[0]: r[1] for r in c.execute("SELECT id, name FROM persons")}
+    _names.update(map=m, ver=ver)
+    return m
+
 def match_emb(emb):
     mat, labels = gallery()
     if mat is None:
@@ -169,11 +206,7 @@ def detect_faces(img, min_face=None):
         except Exception:
             continue
         pid, sim = match_emb(emb)
-        name = None
-        if pid is not None:
-            with db() as c:
-                row = c.execute("SELECT name FROM persons WHERE id=?", (pid,)).fetchone()
-            name = row[0] if row else None
+        name = person_names().get(pid) if pid is not None else None
         out.append({"bbox": bbox, "score": round(float(dets[i][4]), 3),
                     "emb": emb, "person_id": pid, "name": name, "sim": round(sim, 3)})
     return out
@@ -440,21 +473,33 @@ def store_dets(cid, wall, faces, src, w, h):
 
 def rematch_dets():
     """Пересчитать person_id по сохранённым эмбеддингам против актуальной галереи.
-    Дёшево (CPU, без NPU): 512-D косинус на строку. Вызывается после зачисления
-    нового лица — поэтому «добавленные позже» люди начинают подсвечиваться
-    задним числом, без пересканирования видео."""
+    Векторизовано: одно матричное произведение (N×512 @ 512×P) вместо Python-цикла
+    с per-row UPDATE и SELECT changes(). Вызывается после зачисления нового лица —
+    поэтому «добавленные позже» люди подсвечиваются задним числом, без пересканирования
+    видео и без NPU."""
     mat, labels = gallery()
     if mat is None:
         return 0
-    upd = 0
     with db() as c:
-        rows = c.execute("SELECT id, emb FROM dets WHERE emb IS NOT NULL").fetchall()
-        for did, blob in rows:
-            emb = np.frombuffer(blob, dtype=np.float32)
-            pid, _sim = match_emb(emb)
-            c.execute("UPDATE dets SET person_id=? WHERE id=? AND IFNULL(person_id,-1)!=?",
-                      (pid, did, pid))
-            upd += c.execute("SELECT changes()").fetchone()[0]
+        rows = c.execute("SELECT id, person_id, emb FROM dets WHERE emb IS NOT NULL").fetchall()
+        if not rows:
+            return 0
+        ids = [r[0] for r in rows]
+        old = [r[1] for r in rows]
+        embs = np.stack([np.frombuffer(r[2], dtype=np.float32) for r in rows])
+        def _n(a):
+            return a / (np.linalg.norm(a, axis=1, keepdims=True) + 1e-9)
+        # шкала similarity_score = (cos+1)/2 — совпадает с gallery_utils, поэтому
+        # MATCH_THRESH применяется к тому же числу, что и в матчинге на лету
+        sims = (_n(embs) @ _n(mat).T + 1.0) / 2.0
+        best = sims.argmax(axis=1)
+        ok = sims.max(axis=1) >= MATCH_THRESH
+        pids = [int(labels[best[i]]) if ok[i] else None for i in range(len(ids))]
+        upd = 0
+        for p, i, o in zip(pids, ids, old):
+            if p != o:
+                c.execute("UPDATE dets SET person_id=? WHERE id=?", (p, i))
+                upd += 1
     return upd
 
 def _rematch_thread():
@@ -465,25 +510,30 @@ def _rematch_thread():
         print(f"rematch dets: {e}", flush=True)
 
 def prune_dets():
-    """Индекс растёт ~десятки строк/сутки; держим DETS_KEEP_DAYS (видео — на NAS)."""
+    """Индекс растёт ~десятки строк/сутки; держим DETS_KEEP_DAYS (видео — на NAS).
+    После DELETE — TRUNCATE-чекпойнт: усечет WAL до нуля (сбросит 4 МБ на диске)
+    и вернёт освобождённые страницы во фрилист."""
+    cutoff = int(time.time()) - DETS_KEEP_DAYS * 86400
     with db() as c:
-        c.execute("DELETE FROM dets WHERE wall < ?", (int(time.time()) - DETS_KEEP_DAYS * 86400,))
+        n = c.execute("DELETE FROM dets WHERE wall < ?", (cutoff,)).rowcount
+        if n:
+            c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return n
 
 def dets_for(cid, day):
     """Детекции за сутки как epoch-сек: клиент сопоставляет с архивным файлом
-    (имя файла = время старта, offset = wall - start)."""
+    (имя файла = время старта, offset = wall - start). Имена — из кэша, не
+    per-row SELECT (раньше на каждую строку шёл отдельный запрос)."""
+    names = person_names()
     out = []
     with db() as c:
         rows = c.execute("""SELECT wall, tid, bbox, score, person_id, src, w, h
                             FROM dets WHERE cam=? AND wall>=? AND wall<? ORDER BY wall""",
                          (cid, day[0], day[1])).fetchall()
-        for wall, tid, bbox, score, pid, src, w, h in rows:
-            name = None
-            if pid is not None:
-                r = c.execute("SELECT name FROM persons WHERE id=?", (pid,)).fetchone()
-                name = r[0] if r else None
-            out.append({"wall": wall, "tid": tid, "bbox": json.loads(bbox), "score": score,
-                        "person_id": pid, "name": name, "src": src, "w": w, "h": h})
+    for wall, tid, bbox, score, pid, src, w, h in rows:
+        out.append({"wall": wall, "tid": tid, "bbox": json.loads(bbox), "score": score,
+                    "person_id": pid, "name": names.get(pid) if pid is not None else None,
+                    "src": src, "w": w, "h": h})
     return out
 
 def day_bounds(day_str):
