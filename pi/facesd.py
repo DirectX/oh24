@@ -20,7 +20,7 @@
   GET  /api/config / POST /api/config {cam, monitor} — мониторинг по камерам
   GET  /api/monitor/sse                — SSE-поток найденных лиц на live-камерах
 """
-import base64, json, os, re, sqlite3, subprocess, sys, threading, time, urllib.parse
+import base64, glob, json, os, re, sqlite3, subprocess, sys, threading, time, urllib.parse
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -543,6 +543,89 @@ def day_bounds(day_str):
     a = int(d.timestamp())
     return a, a + 86400
 
+def appearances(pid, bounds, cid=None):
+    """Все появления человека за сутки (из индекса dets), опционально по камере.
+    Эпизоды склеиваются на клиенте (по tid и шагу <=30с)."""
+    q = ("SELECT cam, wall, tid, bbox, score, w, h FROM dets "
+         "WHERE person_id=? AND wall>=? AND wall<?")
+    args = [pid, bounds[0], bounds[1]]
+    if cid:
+        q += " AND cam=?"
+        args.append(cid)
+    q += " ORDER BY wall"
+    with db() as c:
+        rows = c.execute(q, args).fetchall()
+    return [{"cam": r[0], "wall": r[1], "tid": r[2], "bbox": json.loads(r[3]),
+             "score": r[4], "w": r[5], "h": r[6]} for r in rows]
+
+SEG_NAME_RE = re.compile(r"_(\d{8})_(\d{6})\.ts$")
+
+def seg_for_wall(prefix, wall):
+    """Архивный 10-мин файл, накрывающий момент wall: среди файлов с именем-стартом
+    <= wall берём ближайший. Границы сегментов НЕ выровнены по эпохе (старт
+    рекордера), поэтому перебором по списку. Ищем и на карте, и на NAS: карта —
+    буфер ~1.4 суток, старые дни лежат только на NAS (иначе превью для них мертво).
+    Возвращает (start_epoch, path) | None."""
+    best = None
+    roots = [VIDEO_DIR]
+    # NAS-дневная папка соответствующая (и соседняя: старт файла может быть
+    # вчерашним для первых минут сегодняшнего)
+    for off_day in (0, -1):
+        day = datetime.fromtimestamp(wall + off_day * 86400).strftime("%Y-%m-%d")
+        roots.append(os.path.join(NAS_DIR, day))
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for off_day in (0, -1):
+            dtag = datetime.fromtimestamp(wall + off_day * 86400).strftime("%Y%m%d")
+            for p in glob.glob(os.path.join(root, f"{prefix}_{dtag}_*.ts")):
+                m = SEG_NAME_RE.search(p)
+                if not m:
+                    continue
+                try:
+                    st = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").timestamp()
+                except ValueError:
+                    continue
+                if st <= wall and (best is None or st > best[0]):
+                    best = (st, p)
+    return best
+
+def det_frame_body(cam, wall, bbox):
+    """Кадр (или кроп с полями 25%) из АРХИВНОГО сегмента для превью поиска.
+    Без записи в БД/шоты — только чтение. ffmpeg ищет по ключевому кадру (~0.2с)."""
+    meta = _cams().get(str(cam))
+    if not meta:
+        return None
+    seg = seg_for_wall(meta["prefix"], float(wall))
+    if not seg:
+        return None
+    st, path = seg
+    off = float(wall) - st
+    out = os.path.join("/tmp", f"detf_{cam}_{int(wall)}.jpg")
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            "-ss", f"{off:.2f}", "-i", path, "-frames:v", "1",
+                            "-q:v", "3", out], capture_output=True, timeout=20)
+        if r.returncode or not os.path.exists(out):
+            return None
+        img = cv2.imread(out)
+        if img is None:
+            return None
+        if bbox and len(bbox) == 4:
+            x1, y1, x2, y2 = [int(v) for v in bbox]
+            h, w = img.shape[:2]
+            pad = int(0.6 * max(x2 - x1, y2 - y1))   # шире кроп: видно контекст сцены
+            img = img[max(0, y1 - pad):min(h, y2 + pad), max(0, x1 - pad):min(w, x2 + pad)]
+            if img.size == 0:
+                img = cv2.imread(out)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        return buf.tobytes() if ok else None
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        try: os.remove(out)
+        except OSError: pass
+
 def monitor_loop():
     """1 Гц: свежий ЗАКРЫТЫЙ сегмент из RAM-окна -> лучший по резкости кадр -> детект.
     Детект маркируется (sn, off) в координатах HLS-таймлайна: клиент рисует его
@@ -685,6 +768,45 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self._json({"error": "некорректная дата"}, 400)
             self._json({"cam": cid, "day": day, "dets": dets_for(cid, bounds)})
+        elif u.path == "/api/appearances":
+            # GET /api/appearances?pid=2&day=2026-12-01[&cam=2614] — появления
+            # человека за сутки из индекса dets (эпизоды склеивает клиент)
+            pid = (q.get("pid") or [""])[0]
+            day = (q.get("day") or [""])[0]
+            cid = (q.get("cam") or [""])[0] or None
+            if not pid.isdigit() or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                return self._json({"error": "нужны pid и day=ГГГГ-ММ-ДД"}, 400)
+            try:
+                bounds = day_bounds(day)
+            except Exception:
+                return self._json({"error": "некорректная дата"}, 400)
+            with db() as c:
+                row = c.execute("SELECT name FROM persons WHERE id=?", (int(pid),)).fetchone()
+            if not row:
+                return self._json({"error": "нет такого человека"}, 404)
+            aps = appearances(int(pid), bounds, cid)
+            self._json({"pid": int(pid), "name": row[0], "day": day,
+                        "cam": cid, "appearances": aps})
+        elif u.path == "/api/detframe":
+            # GET /api/detframe?cam=2614&wall=1796000000 — превью из АРХИВНОГО
+            # сегмента (кроп с полями), без записи в БД. Для карточек поиска.
+            cid = (q.get("cam") or [""])[0]
+            wall = (q.get("wall") or [""])[0]
+            if not cid or not wall:
+                return self._json({"error": "нужны cam и wall"}, 400)
+            bbox = None
+            if q.get("bbox"):
+                try: bbox = json.loads(q["bbox"][0])
+                except Exception: pass
+            body = det_frame_body(cid, float(wall), bbox)
+            if body is None:
+                return self._json({"error": "кадр недоступен (нет сегмента на NAS/карте)"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(body)
         elif u.path == "/api/config":
             with db() as c:
                 rows = c.execute("SELECT cam, monitor FROM config").fetchall()

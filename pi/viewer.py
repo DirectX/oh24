@@ -153,6 +153,14 @@ font-variant-numeric:tabular-nums;display:flex;justify-content:space-between}
 .sideNote{padding:10px 6px;color:var(--dim);font-size:12px}
 /* ---- лица ---- */
 #faces{overflow:hidden}
+#results{flex:1;overflow-y:auto;padding:10px;display:grid;
+grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;align-content:start}
+.ep{background:var(--pan);border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent}
+.ep:hover{border-color:var(--acc)}
+.ep img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#000}
+.ep .cap{padding:6px 8px;font-size:12px;line-height:1.5}
+.ep .cap b{color:var(--acc)}
+@media (max-width:760px){#results{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}}
 #fmain{flex:1;display:flex;min-height:0}
 #fthumbs{width:150px;background:var(--pan);overflow-y:auto;padding:6px;flex-shrink:0;
 display:flex;flex-direction:column;gap:6px}
@@ -221,7 +229,7 @@ color:#fff;padding:9px 16px;border-radius:9px;display:none;z-index:60;max-width:
 <div id=side><h1>📹 __HOME_LABEL__</h1><div id=cams></div>
 <div class=sideNote>live — напрямую с сервера дома;<br>архив — с карты OrangePi</div></div>
 <div id=main>
- <div id=tabs><button id=tabV class=on>📹 Видео</button><button id=tabF>😀 Лица</button></div>
+ <div id=tabs><button id=tabV class=on>📹 Видео</button><button id=tabF>😀 Лица</button><button id=tabS>🔍 Поиск</button></div>
 
  <div class=view id=videoView>
   <div id=bar>
@@ -262,6 +270,17 @@ color:#fff;padding:9px 16px;border-radius:9px;display:none;z-index:60;max-width:
   </div>
   <div id=note2 style="color:var(--dim);padding:0 12px 8px"></div>
  </div>
+
+ <div class=view id=searchView style=display:none>
+  <div id=bar>
+   <select id=sPerson></select>
+   <select id=sDay></select>
+   <select id=sCam></select>
+   <button id=sGo class=pri>🔍 найти</button>
+   <span id=sNote style="color:var(--dim);margin-left:auto;align-self:center;font-size:12px"></span>
+  </div>
+  <div id=results></div>
+ </div>
 </div>
 
 <div id=dlgWrap><div id=dlg>
@@ -289,10 +308,14 @@ async function j(url,opt){const r=await fetch(url,opt);const d=await r.json().ca
 function post(url,body){return j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
 
 /* ---------- вкладки ---------- */
-$('tabV').onclick=()=>{setTab('v')};$('tabF').onclick=()=>{setTab('f')};
+$('tabV').onclick=()=>{setTab('v')};$('tabF').onclick=()=>{setTab('f')};$('tabS').onclick=()=>{setTab('s')};
 function setTab(t){$('tabV').className=t=='v'?'on':'';$('tabF').className=t=='f'?'on':'';
- $('videoView').style.display=t=='v'?'flex':'none';$('faces').style.display=t=='f'?'flex':'none';
- if(t=='f'){loadShots();loadPersons();loadMonCfg()}else{stopSSE()}}
+ $('tabS').className=t=='s'?'on':'';
+ $('videoView').style.display=t=='v'?'flex':'none';
+ $('faces').style.display=t=='f'?'flex':'none';
+ $('searchView').style.display=t=='s'?'flex':'none';
+ if(t=='f'){loadShots();loadPersons();loadMonCfg()}else{stopSSE()}
+ if(t=='s')initSearch()}
 
 /* ---------- видео ---------- */
 function mkHls(live){if(hls){hls.destroy();hls=null}
@@ -624,6 +647,86 @@ async function loadMonCfg(){
    catch(e){toast(e.message)}};
   l.appendChild(cb);l.appendChild(document.createTextNode(' '+c.name));el.appendChild(l)}}
 
+/* ---------- поиск по людям ---------- */
+let sInit=false;
+function initSearch(){
+ if(sInit)return; sInit=true;
+ // дни: union по всем камерам
+ const days=new Set(); for(const c of CAMS) for(const d of c.days) days.add(d);
+ const dl=[...days].sort().reverse();
+ $('sDay').innerHTML=dl.map(d=>`<option value=${d}>${d}</option>`).join('')||'<option>нет архива</option>';
+ $('sCam').innerHTML='<option value="">все камеры</option>'+
+  CAMS.map(c=>`<option value=${c.id}>${esc(c.name)}</option>`).join('');
+ $('sGo').onclick=doSearch;
+ refreshPersonSel();
+ if(!PERSONS.length)loadPersons().then(refreshPersonSel)}
+function refreshPersonSel(){
+ const cur=$('sPerson')&&$('sPerson').value;
+ $('sPerson').innerHTML=(PERSONS.length?'':'<option value="">— нет людей —</option>')+
+  PERSONS.map(p=>`<option value=${p.id}>${esc(p.name)} (${p.faces})</option>`).join('');
+ if(cur)$('sPerson').value=cur}
+async function doSearch(){
+ const pid=$('sPerson').value, day=$('sDay').value, cam=$('sCam').value;
+ const el=$('results'); el.innerHTML=''; $('sNote').textContent='';
+ if(!pid||!day){toast('выберите человека и день');return}
+ $('sNote').textContent='поиск…';
+ let d;
+ try{d=await j(`/faces/api/appearances?pid=${pid}&day=${day}`+(cam?`&cam=${cam}`:''))}
+ catch(e){$('sNote').textContent='';toast('ошибка: '+e.message);return}
+ const aps=d.appearances||[];
+ $('sNote').textContent=`${aps.length} детекций`;
+ if(!aps.length){el.innerHTML='<div style="color:var(--dim);padding:12px">нет появлений за этот день — проверьте, что камера под мониторингом (😀-бейдж на видео)</div>';return}
+ // эпизоды: склейка по tid с шагом <=30с внутри камеры; разрыв >30с начинает
+ // новый эпизод того же трека (людям свойственно выходить и возвращаться)
+ const eps=[];
+ const byT={};
+ for(const a of aps){
+  const k=a.cam+'/'+a.tid;
+  let arr=byT[k];
+  if(!arr||a.wall-arr[arr.length-1].wall>30){
+   arr=[a]; byT[k]=arr; eps.push(arr)}
+  else arr.push(a)}
+ const epO=eps.map(arr=>{
+  const best=arr.reduce((x,y)=>y.score>x.score?y:x);
+  return {cam:String(arr[0].cam),wall0:arr[0].wall,wall1:arr[arr.length-1].wall,
+   n:arr.length,best:best}}).sort((a,b)=>a.wall0-b.wall0);
+ for(const ep of epO){
+  const c=CAMS.find(x=>String(x.id)===ep.cam)||{name:ep.cam};
+  const t0=new Date(ep.wall0*1000),t1=new Date(ep.wall1*1000);
+  const hm=x=>x.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+  const div=document.createElement('div');div.className='ep';
+  div.innerHTML=`<img loading=lazy src="/faces/api/detframe?cam=${ep.cam}&wall=${ep.wall0}&bbox=${encodeURIComponent(JSON.stringify(ep.best.bbox))}">
+   <div class=cap><b>${esc(c.name)}</b><br>${hm(t0)}–${hm(t1)} · ${ep.n} с в кадре<br>
+   <span style=color:var(--dim)>score ${ep.best.score.toFixed(2)}</span></div>`;
+  div.onclick=()=>openEpisode(ep,day);
+  el.appendChild(div)}
+ refreshPersonSel()}
+async function openEpisode(ep,day){
+ setTab('v');
+ cur=CAMS.find(x=>String(x.id)===ep.cam)||cur;
+ renderCams();
+ // день в селекторе видео
+ await renderDays();
+ $('day').value=day;
+ await renderSegs();
+ // сегмент, накрывающий wall0: имена ЧЧММ = старт, длительность 10 мин
+ const segs=dayList; let pick=null;
+ const mins=ep.wall0%86400; // локальные минуты суток… нет: проще по имени
+ // имя файла ГГГГММДД_ЧЧММСС => старт; берём ближайший <= wall0 (как на сервере)
+ const w0=ep.wall0;
+ for(const[t,f,sz]of segs){
+  const e=segEpoch(f);
+  if(e<=w0&&(pick===null||e>segEpoch(pick[1])))pick=[t,f,sz]}
+ if(!pick){toast('нет сегмента за этим временем');return}
+ liveOn=true; $('bLiveFaces').className='on';
+ try{localStorage.setItem('oh24_showframes','1')}catch(e){}
+ playSeg(pick[1],`${cur.name} ${pick[0].slice(0,2)}:${pick[0].slice(2,4)} — поиск`);
+ await loadArchDets(); buildArchT();
+ const seek=ep.wall0-segEpoch(pick[1])+1;
+ const doSeek=()=>{v.currentTime=Math.max(0,seek)};
+ if(v.readyState>=1)doSeek(); else v.addEventListener('loadedmetadata',doSeek,{once:true});
+ toast('переход: '+cur.name+' '+pick[0].slice(0,2)+':'+pick[0].slice(2,4))}
+
 /* ---------- старт ---------- */
 (async()=>{CAMS=await j('/api/state');
  if(!CAMS.length){note.textContent='нет камер в списке';return}
@@ -632,7 +735,8 @@ async function loadMonCfg(){
  // восстановление показа рамок после F5 (liveOn из localStorage)
  if(liveOn){$('bLiveFaces').className='on';
   if(mode=='live'&&cur&&monOf(cur))startSSE();else if(mode!='live')buildArchT()}
- if(location.hash=='#faces')setTab('f')})();
+ if(location.hash=='#faces')setTab('f');
+ if(location.hash=='#search')setTab('s')})();
 // фон: перечитываем /api/state каждые 30с — near/near_age меняются (оператор может
 // заморозить источник, наше окно тогда замирает); текущее воспроизведение не трогаем
 setInterval(async()=>{try{
