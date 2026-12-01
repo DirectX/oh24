@@ -306,6 +306,19 @@ function mkHls(live){if(hls){hls.destroy();hls=null}
    if(live&&fromBuf&&d.type===Hls.ErrorTypes.NETWORK_ERROR){
      note.textContent='буфер недоступен — пробую CDN…';
      if(cur&&cur.live)playUrl(cur.live,cur.name+' — прямой эфир (CDN)','live');return}
+   if(d.type===Hls.ErrorTypes.MEDIA_ERROR){
+     // залипание на несколько минут НАВСЕГДА (жалоба 2026-12-01): MSE-ошибка
+     // (bufferStalled/append) не лечилась — обработчик только CDN-фолбэкал по сети.
+     // recoverMediaError — штатный сброс MSE-очередей; если не помогло дважды —
+     // полный перезапуск потока.
+     hls._mrec=(hls._mrec||0)+1;
+     if(hls._mrec>=3){hls._mrec=0;
+       note.textContent='залипание — перезапускаю поток…';
+       if(live){goLive()}else if(curSeg){playSeg(curSeg,note.textContent)}
+       return}
+     note.textContent='залипание — восстанавливаю буфер…';
+     try{hls.recoverMediaError()}catch(_){}
+     return}
    note.textContent='ошибка: '+d.details});
  return hls}
 function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
@@ -458,7 +471,18 @@ function ovLoop(){
  const arch=mode!='live';
  if(!liveOn||!Object.keys(TFACES).length){
   if(c.width){c.width=0;c.height=0}return}
- c.width=TW;c.height=TH;ctx.clearRect(0,0,TW,TH);
+ // Рамки ПОВЕРХ КОНТЕНТА видео, а не поверх box элемента (жалоба 2026-12-01):
+ // у вертикальных потоков 9:16 в широком окне — pillarbox слева/справа, и canvas
+ // с inset:100% растягивал координаты на чёрные полосы — рамки «плыли» вправо.
+ // Считаем content-rect как object-fit:contain и рисуем в пиксельных координатах
+ // кадра через трансформацию.
+ const cw=v.clientWidth,ch=v.clientHeight;
+ const vw=v.videoWidth||TW,vh=v.videoHeight||TH;
+ if(!cw||!ch||!vw||!vh){if(c.width){c.width=0;c.height=0}return}
+ if(c.width!==cw||c.height!==ch){c.width=cw;c.height=ch}
+ ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,cw,ch);
+ const sc=Math.min(cw/vw,ch/vh),ox=(cw-vw*sc)/2,oy=(ch-vh*sc)/2;
+ ctx.setTransform(sc,0,0,sc,ox,oy);
  const vt=v.currentTime;
  for(const tid in TFACES){
   const pts=TFACES[tid].pts;
@@ -474,13 +498,13 @@ function ovLoop(){
        name:al<.5?a.name:b.name,pid:al<.5?a.pid:b.pid}}
    const alpha=vt-a.t>6?Math.max(0,1-(vt-a.t-6)/2):1;
    ctx.globalAlpha=alpha;
-   ctx.lineWidth=Math.max(2,TW/450);
+   ctx.lineWidth=2/sc;
    ctx.strokeStyle=p.pid?'#3ddc84':'#ffffff';
    ctx.strokeRect(p.x,p.y,p.w,p.h);
-   if(p.name){ctx.font=(TW/38)+'px system-ui';ctx.fillStyle='#0a5c30';
+   if(p.name){ctx.font=(vw/38)+'px system-ui';ctx.fillStyle='#0a5c30';
     const lbl=p.name,wpx=ctx.measureText(lbl).width+8;
-    ctx.fillRect(p.x,p.y-TW/32,wpx,TW/32);
-    ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-TW/75)}
+    ctx.fillRect(p.x,p.y-vw/32,wpx,vw/32);
+    ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-vw/75)}
    continue}
   // live: прежнее поведение с очисткой
   // отбрасываем точки далеко в прошлом
@@ -497,13 +521,13 @@ function ovLoop(){
   if(!p)continue;
   const alpha=!b?Math.max(0,1-(vt-a.t-1.5)/1):1;   // фейд-аут при пропаже
   ctx.globalAlpha=alpha;
-  ctx.lineWidth=Math.max(2,TW/450);
+  ctx.lineWidth=2/sc;
   ctx.strokeStyle=p.pid?'#3ddc84':'#ffffff';
   ctx.strokeRect(p.x,p.y,p.w,p.h);
-  if(p.name){ctx.font=(TW/38)+'px system-ui';ctx.fillStyle='#0a5c30';
+  if(p.name){ctx.font=(vw/38)+'px system-ui';ctx.fillStyle='#0a5c30';
    const lbl=p.name+' '+Math.round(p.sim*100)+'%',wpx=ctx.measureText(lbl).width+8;
-   ctx.fillRect(p.x,p.y-TW/32,wpx,TW/32);
-   ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-TW/75)}}
+   ctx.fillRect(p.x,p.y-vw/32,wpx,vw/32);
+   ctx.fillStyle='#fff';ctx.fillText(lbl,p.x+4,p.y-vw/75)}}
  ctx.globalAlpha=1}
 function clearOv(){const c=$('ov'),ctx=c.getContext('2d');c.width=0;c.height=0}
 rafId=requestAnimationFrame(ovLoop);

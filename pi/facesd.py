@@ -548,6 +548,7 @@ def monitor_loop():
     Детект маркируется (sn, off) в координатах HLS-таймлайна: клиент рисует его
     с опережением (видео отстаёт от live-края) и интерполирует между точками,
     создавая эффект непрерывного распознавания на 25 fps."""
+    last_sn = {}   # cid -> serial разобранного сегмента (дедупликация)
     while True:
         cams = monitor_enabled()
         meta_all = _cams()
@@ -561,6 +562,14 @@ def monitor_loop():
             if not segs:
                 time.sleep(1); continue
             sn, fname, dur = segs[-1]
+            # Дедупликация: сегмент живёт ~4с, но цикл крутится 1 Гц. Без этого
+            # best_frame запускал 3 ffmpeg-софт-декода на КАЖДЫЙ тик каждой
+            # камеры (4 камеры = 12 декодов 1080p/сек) — это душило copy-рекордеры
+            # улиц, сегменты приходили поздно, плеер «тупил» при переключении.
+            # Разбираем сегмент ОДИН раз; на повторе — только держим SSE живым.
+            if last_sn.get(cid) == sn:
+                time.sleep(max(0.2, 1.0 / MON_FPS - (time.time() - t0))); continue
+            last_sn[cid] = sn
             bf = best_frame(os.path.join(LIVE_DIR, meta["prefix"], fname), dur, cid)
             if bf:
                 off, img, sh = bf
