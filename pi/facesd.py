@@ -653,13 +653,25 @@ def monitor_loop():
             if last_sn.get(cid) == sn:
                 time.sleep(max(0.2, 1.0 / MON_FPS - (time.time() - t0))); continue
             last_sn[cid] = sn
-            bf = best_frame(os.path.join(LIVE_DIR, meta["prefix"], fname), dur, cid)
+            seg_path = os.path.join(LIVE_DIR, meta["prefix"], fname)
+            bf = best_frame(seg_path, dur, cid)
             if bf:
                 off, img, sh = bf
                 with _lock:
                     faces = detect_faces(img)
                 associate(cid, faces)
-                wall = time.time()
+                # Время СОБЫТИЯ, а не обработки. Кадр снят на off внутри сегмента,
+                # сегмент закрыт в close_t (= mtime). time.time() сюда уходил на
+                # (dur-off)+задержку обработки вперёд: 1..5с для 4-с сегментов.
+                # Индекс связывает live и архив по wall-clock, поэтому смещение
+                # ломало и оверлей архива, и переход из поиска: каррика указывала
+                # на чужой 10-мин файл (жалоба 2026-12-03: «открывается
+                # нерелевантный видеофрагмент»).
+                try:
+                    close_t = os.path.getmtime(seg_path)
+                except OSError:
+                    close_t = time.time()
+                wall = close_t - max(0.0, dur - off)
                 # индекс: face -> 1-сек bin по wall-clock (связывает live и архив)
                 store_dets(cid, wall, faces, "live", img.shape[1], img.shape[0])
                 payload = {"cam": cid, "cam_name": meta["name"], "wall": wall,

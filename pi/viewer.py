@@ -23,6 +23,10 @@ load_env()
 
 VIDEO_DIR = os.environ.get("OH24_VIDEO_DIR", "/srv/cams/video")
 LIVE_DIR = os.environ.get("OH24_LIVE_DIR", "/dev/shm/live")
+# NAS-зеркало архива: карта держит ~1.4 суток, индекс dets живёт 60 дней.
+# Без чтения отсюда клик по старому дню открывал нерелевантный фрагмент
+# (день отсутствовал в селекторе -> renderSegs грузил чужой день).
+NAS_DIR = os.environ.get("OH24_NAS_DIR", "/srv/cams/backup/oh24-cams")
 CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 HLSJS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hls.min.js")
 HOME_LABEL = os.environ.get("OH24_HOME_LABEL", "Камеры")
@@ -64,6 +68,11 @@ def state():
                     days.add(f"{d[0:4]}-{d[4:6]}-{d[6:8]}")
         except FileNotFoundError:
             pass
+        # дни, уже выгруженные на NAS (иначе старый день не появляется в
+        # селекторе и поиск по лицам открывает чужой фрагмент)
+        for day, items in nas_days().items():
+            if any(pfx == c["prefix"] for _, _, pfx in items):
+                days.add(day)
         c["days"] = sorted(days, reverse=True)
         if c["prefix"] in live_names:
             c["near"] = f"/live/{urllib.parse.quote(c['prefix'])}/index.m3u8"
@@ -82,11 +91,65 @@ def state():
 def find_files(prefix, day):
     d = day.replace("-", "")
     out = []
-    for f in os.listdir(VIDEO_DIR):
-        m = SEG_RE.match(f)
-        if m and m.group("prefix") == prefix and m.group("d") == d:
-            out.append((m.group("t"), f, os.path.getsize(os.path.join(VIDEO_DIR, f))))
+    try:
+        for f in os.listdir(VIDEO_DIR):
+            m = SEG_RE.match(f)
+            if m and m.group("prefix") == prefix and m.group("d") == d:
+                out.append((m.group("t"), f, os.path.getsize(os.path.join(VIDEO_DIR, f))))
+    except FileNotFoundError:
+        pass
+    # NAS: файлы этого дня, уже выгруженные с карты (индекс dets живёт 60 дней,
+    # карта ~1.4 суток — без этого клик по старому дню давал чужой фрагмент)
+    have = {x[1] for x in out}
+    for fname, sz, pfx in nas_days().get(day, []):
+        if pfx == prefix and fname not in have:
+            m = SEG_RE.match(fname)
+            out.append((m.group("t"), fname, sz))
     return sorted(out)
+
+_NAS_CACHE = {"t": 0.0, "days": {}}   # день -> [(fname, size, prefix)]
+_NAS_TTL = 600.0                     # readdir по CIFS дорог, перебираем раз в 10 мин
+
+def nas_days():
+    global _NAS_CACHE
+    now = time.time()
+    if now - _NAS_CACHE["t"] > _NAS_TTL:
+        days = {}
+        try:
+            for d in os.listdir(NAS_DIR):
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                    continue
+                items = []
+                try:
+                    for e in os.scandir(os.path.join(NAS_DIR, d)):
+                        m = SEG_RE.match(e.name)
+                        if not m:
+                            continue
+                        try: sz = e.stat().st_size
+                        except OSError: sz = 0
+                        items.append((e.name, sz, m.group("prefix")))
+                except OSError:
+                    pass
+                if items:
+                    days[d] = items
+        except OSError:
+            pass  # NAS отмонтирован/сетевой сбой — остаёмся на карте
+        _NAS_CACHE = {"t": now, "days": days}
+    return _NAS_CACHE["days"]
+
+def resolve_media(name):
+    base = os.path.basename(name)
+    for cand in (name, name.encode("latin-1", "ignore").decode("utf-8", "ignore")):
+        p = os.path.join(VIDEO_DIR, os.path.basename(cand))
+        if os.path.isfile(p):
+            return p
+    m = SEG_RE.match(base)
+    if m:
+        d = m.group("d")
+        p = os.path.join(NAS_DIR, f"{d[0:4]}-{d[4:6]}-{d[6:8]}", base)
+        if os.path.isfile(p):
+            return p
+    return None
 
 def prefix_for(cam_id):
     for c in cameras():
@@ -106,8 +169,9 @@ def m3u8_day(prefix, day):
     return "\n".join(lines)
 
 def m3u8_one(fname):
-    p = os.path.join(VIDEO_DIR, os.path.basename(fname))
-    if not os.path.isfile(p):
+    # resolve_media: карта + NAS (иначе сегмент, уже выгруженный с карты,
+    # не открывался бы из поиска по лицам)
+    if not resolve_media(fname):
         return None
     return ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:600\n"
             "#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:600.0,\n/media/"
@@ -351,8 +415,10 @@ function renderCams(){$('cams').innerHTML='';for(const c of CAMS){
  // на каждой камере, а не только в другой вкладке
  d.innerHTML=(monOf(c)?'<span id=cam></span>':'')+`<span>${esc(c.name)}</span>`+(stale?'<span class=off>окно замерло</span>':c.days.length?'':`<span class=off>нет архива</span>`);
  d.onclick=()=>{cur=c;renderCams();renderDays();renderMonBadge();goLive()};$('cams').appendChild(d)}}
-function renderDays(){$('day').innerHTML='';for(const d of cur.days){
- const o=document.createElement('option');o.value=o.textContent=d;$('day').appendChild(o)}renderSegs()}
+function renderDays(day){$('day').innerHTML='';for(const d of cur.days){
+ const o=document.createElement('option');o.value=o.textContent=d;$('day').appendChild(o)}
+ if(day)$('day').value=day;
+ return renderSegs()}   // async: вызывающие (openEpisode) ждут день перед seek
 async function renderSegs(){if(!cur)return;
  const list=await j(`/api/segments?cam=${cur.id}&day=${$('day').value}`);
  dayList=list;$('segs').innerHTML='';$('seg').innerHTML='';
@@ -705,16 +771,15 @@ async function openEpisode(ep,day){
  setTab('v');
  cur=CAMS.find(x=>String(x.id)===ep.cam)||cur;
  renderCams();
- // день в селекторе видео
- await renderDays();
- $('day').value=day;
- await renderSegs();
- // сегмент, накрывающий wall0: имена ЧЧММ = старт, длительность 10 мин
- const segs=dayList; let pick=null;
- const mins=ep.wall0%86400; // локальные минуты суток… нет: проще по имени
- // имя файла ГГГГММДД_ЧЧММСС => старт; берём ближайший <= wall0 (как на сервере)
- const w0=ep.wall0;
- for(const[t,f,sz]of segs){
+ // день ставится ВНУТРИ renderDays: раньше тут была гонка — renderDays запускал
+ // renderSegs на старом дне, а openEpisode тут же дёргал его на новом; какой
+ // fetch вернётся последним, та dayList и оставалась. Отсюда «нерелевантный
+ // видеофрагмент» даже для дней, лежащих на карте (жалоба 2026-12-03).
+ await renderDays(day);
+ // сегмент, накрывающий wall0: имя файла = старт записи (strftime), берём
+ // ближайший <= wall0 — та же логика, что и на сервере для превью
+ const w0=ep.wall0; let pick=null;
+ for(const[t,f,sz]of dayList){
   const e=segEpoch(f);
   if(e<=w0&&(pick===null||e>segEpoch(pick[1])))pick=[t,f,sz]}
  if(!pick){toast('нет сегмента за этим временем');return}
@@ -773,12 +838,9 @@ class H(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
     def _file(self, path, disposition=None):
-        full = os.path.join(VIDEO_DIR, os.path.basename(path))
-        if not os.path.isfile(full):
-            alt = path.encode("latin-1", "ignore").decode("utf-8", "ignore")
-            full = os.path.join(VIDEO_DIR, os.path.basename(alt))
-            if not os.path.isfile(full):
-                return self._send(404, "нет файла", "text/plain; charset=utf-8")
+        full = resolve_media(path)
+        if not full:
+            return self._send(404, "нет файла", "text/plain; charset=utf-8")
         size = os.path.getsize(full)
         rng = self.headers.get("Range")
         start, end = 0, size - 1
