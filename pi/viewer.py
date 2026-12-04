@@ -8,7 +8,7 @@
   * Архив: .m3u8-плейлисты генерируются на лету; транспорт отдаётся с Range.
   * Всё, что касается лиц, проксируется в facesd (127.0.0.1:8091) на /faces/*.
 """
-import json, os, re, threading, time, urllib.error, urllib.parse, urllib.request
+import hashlib, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def load_env(path=None):
@@ -27,6 +27,17 @@ LIVE_DIR = os.environ.get("OH24_LIVE_DIR", "/dev/shm/live")
 # Без чтения отсюда клик по старому дню открывал нерелевантный фрагмент
 # (день отсутствовал в селекторе -> renderSegs грузил чужой день).
 NAS_DIR = os.environ.get("OH24_NAS_DIR", "/srv/cams/backup/oh24-cams")
+# ── «ремонт» лифтовых сегментов по требованию ────────────────────────────────
+# Оператор не шлёт кадры, когда лифт стоит: замер сегмента 16:20 (04.12, 2617) —
+# 8848 кадров вместо 15025, 76 дыр на 250.6 с (макс 12.4 с), а аудио лежит на
+# +1346 с впереди видео (след reconnect) → duration источника 2069 с. VLC строит
+# свой clock и прощает; MSE — нет: буфер встаёт, перемотка бесполезна.
+# Лечится только ремейком: -vf fps=25 (заморозка последнего кадра вместо дыр) +
+# отказ от звука, когда его PTS вне видеотаймлайна. Архив-оригинал (-c copy,
+# с доказанными звуком и дырами) НЕ трогаем — ремонт это производная копия,
+# кэш на eMMC (177 ГБ свободно), чтобы не конкурировать с записью за microSD.
+REPAIR_DIR = os.environ.get("OH24_REPAIR_DIR", "/var/lib/oh24/repair")
+REPAIR_CAP_MB = 12000
 CAMLIST = os.environ.get("OH24_CAMLIST", "/srv/cams/cameras.list")
 HLSJS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hls.min.js")
 HOME_LABEL = os.environ.get("OH24_HOME_LABEL", "Камеры")
@@ -139,6 +150,13 @@ def nas_days():
 
 def resolve_media(name):
     base = os.path.basename(name)
+    # отремонтированные куски: rep_<hash>/part_*.ts (см. repair_segment)
+    m = re.fullmatch(r"rep_([0-9a-f]{12})_(part_\d+\.ts)", base)
+    if m:
+        p = os.path.join(REPAIR_DIR, "rep_" + m.group(1), m.group(2))
+        if os.path.isfile(p):
+            return p
+        return None
     for cand in (name, name.encode("latin-1", "ignore").decode("utf-8", "ignore")):
         p = os.path.join(VIDEO_DIR, os.path.basename(cand))
         if os.path.isfile(p):
@@ -150,6 +168,114 @@ def resolve_media(name):
         if os.path.isfile(p):
             return p
     return None
+
+_REPAIR_LOCKS = {}
+_REPAIR_LOCKS_MU = threading.Lock()
+
+def repair_key(fname):
+    return "rep_" + hashlib.md5(fname.encode("utf-8")).hexdigest()[:12]
+
+def _repair_done(pl):
+    """Маркер завершения: hls-мулексор создаёт index.m3u8 СРАЗУ (дописывает по
+    мере кодировки) — без .done статус рапортовал «готово» на 10-й секунде,
+    а GET отдавал обрезанный манифест."""
+    return os.path.isfile(pl + ".done")
+
+def repair_segment(fname):
+    """freeze-fill ремейк 10-мин лифтового сегмента -> (playlist_text, [parts]).
+    Оригинальный архив не трогаем: это производная копия в кэш на eMMC.
+    Тот же рецепт, что live-ветка record2.sh: -vf fps=25 дублирует последний
+    кадр вместо дыр оператора (сцена при этом стоит — дубликат семантически
+    верен), звук сбрасывается: в ремонтных образцах его PTS уехал на +1346 с
+    (след reconnect) — восстановить синхрон по метаданным нельзя.
+    Блокировка на файл: двойной клик не запустит две кодировки."""
+    key = repair_key(fname)
+    with _REPAIR_LOCKS_MU:
+        lk = _REPAIR_LOCKS.setdefault(key, threading.Lock())
+    with lk:
+        outdir = os.path.join(REPAIR_DIR, key)
+        pl = os.path.join(outdir, "index.m3u8")
+        if os.path.isfile(pl) and _repair_done(pl):
+            try:
+                return open(pl, encoding="utf-8").read(), True
+            except OSError:
+                pass
+        src = resolve_media(fname)
+        if not src:
+            return None, False
+        os.makedirs(outdir, exist_ok=True)
+        # nice 19: ремонт не должен отбирать CPU у рекордеров (главный приоритет)
+        r = subprocess.run(
+            ["nice", "-n", "19", "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-err_detect", "ignore_err", "-i", src,
+             "-map", "0:v:0", "-vf", "fps=25", "-an",
+             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+             "-profile:v", "main", "-level", "4.1", "-crf", "26", "-bf", "0",
+             "-g", "50", "-pix_fmt", "yuv420p",
+             "-f", "hls", "-hls_time", "4", "-hls_list_size", "0",
+             "-hls_flags", "independent_segments",
+             "-hls_segment_filename", os.path.join(outdir, "part_%03d.ts"),
+             pl],
+            timeout=1800)
+        if r.returncode != 0 or not os.path.isfile(pl):
+            return None, False
+        # hls.js резолвит пути плейлиста относительно URL манифеста, поэтому
+        # части прописываем абсолютными /media/-ссылками (resolve_media их
+        # распознаёт по префиксу rep_<hash>_)
+        try:
+            txt = open(pl, encoding="utf-8").read()
+        except OSError:
+            return None, False
+        fixed = "\n".join(
+            ("/media/%s_%s" % (key, ln)) if re.fullmatch(r"part_\d+\.ts", ln.strip())
+            else ln for ln in txt.splitlines()) + "\n"
+        try:
+            open(pl, "w", encoding="utf-8").write(fixed)
+        except OSError:
+            pass
+        try:
+            open(pl + ".done", "w").close()
+        except OSError:
+            pass
+        repair_prune()
+        return fixed, True
+
+def repair_prune():
+    """LRU-ротация кэша ремонта (eMMC, не microSD — запись не конкурирует)."""
+    try:
+        entries = []
+        for d in os.listdir(REPAIR_DIR):
+            p = os.path.join(REPAIR_DIR, d)
+            if not d.startswith("rep_") or not os.path.isdir(p):
+                continue
+            sz = sum(os.path.getsize(os.path.join(p, f))
+                     for f in os.listdir(p) if f.endswith(".ts"))
+            entries.append((os.path.getmtime(p), sz, p))
+        total = sum(e[1] for e in entries)
+        cap = REPAIR_CAP_MB * 1048576
+        if total <= cap:
+            return
+        for mt, sz, p in sorted(entries):          # старые первыми
+            shutil.rmtree(p, ignore_errors=True)
+            total -= sz
+            if total <= cap * 0.9:
+                break
+    except OSError:
+        pass
+
+def repair_state(fname):
+    """(готово?, размер_кэша_МБ) для кнопки."""
+    d = os.path.join(REPAIR_DIR, repair_key(fname))
+    p = os.path.join(d, "index.m3u8")
+    ok = os.path.isfile(p) and _repair_done(p)
+    sz = 0
+    try:
+        for f in os.listdir(d):
+            if f.endswith(".ts"):
+                sz += os.path.getsize(os.path.join(d, f))
+    except OSError:
+        pass
+    return ok, sz // 1048576
 
 def prefix_for(cam_id):
     for c in cameras():
@@ -235,9 +361,9 @@ display:flex;flex-direction:column;gap:6px}
 font-size:10px;padding:1px 4px;font-variant-numeric:tabular-nums}
 #fstage{flex:1;display:flex;align-items:center;justify-content:center;background:#000;
 min-width:0;position:relative}
-#fbox{position:relative;display:inline-flex;max-width:100%;max-height:100%}
-#fimg{max-width:100%;max-height:100%;display:block}
-#rects{position:absolute;inset:0}
+#fbox{position:relative;display:inline-block;max-width:100%;max-height:100%;line-height:0}
+#fimg{max-width:100%;max-height:100%;width:auto;height:auto;display:block}
+#rects{position:absolute;inset:0}   # точные координаты наводит fitRects (JS)
 .rect{position:absolute;border:2px solid #fff;cursor:pointer;border-radius:2px}
 .rect.known{border-color:var(--grn)}
 .rect .lbl{position:absolute;left:-2px;top:-22px;background:#000000c0;color:#fff;
@@ -303,6 +429,7 @@ color:#fff;padding:9px 16px;border-radius:9px;display:none;z-index:60;max-width:
    <select id=seg></select>
    <button id=bPlay>▶ сегмент</button>
    <button id=bDay>▶ весь день</button>
+   <button id=bRep title="Перебрать сегмент в валидный для веб-плеера вид: заморозка последнего кадра вместо дыр оператора, без звука (когда его PTS уехал). Оригинал архива не трогается; результат — кэш на eMMC">🛠 ремонт</button>
    <button id=bSnap>📸 скриншот</button>
    <a id=bDl style="margin-left:auto;color:var(--acc);text-decoration:none;align-self:center">⬇ .ts</a>
   </div>
@@ -438,6 +565,25 @@ function playUrl(u,label,md,seg){const h=mkHls(md=='live');if(!h)return;h.loadSo
 function playSeg(f,label){playUrl('/seg.m3u8?f='+encodeURIComponent(f),label,'seg',f);
  // кнопка ⬇ скачивает ТЕКУЩИЙ сегмент (была ошибка: всегда первый в списке)
  $('bDl').href='/media/'+encodeURIComponent(f)}
+/* 🛠 ремонт: freeze-fill ремейк сегмента (см. repair_segment в сервере).
+   Кодировка ~1-2 мин → фоновый POST + поллинг статуса; готовый кэш играет
+   мгновенно и перематывается (CFR 25fps, 0 дыр, без рассинхронного звука). */
+let repPoll=null;
+$('bRep').onclick=async()=>{
+ if(!curSeg){toast('сначала откройте сегмент архива');return}
+ const f=curSeg;
+ $('bRep').disabled=true;$('bRep').textContent='🛠 ремонт…';
+ try{await post('/api/repair',{f:f})}
+ catch(e){toast('не удалось начать: '+e.message);$('bRep').disabled=false;$('bRep').textContent='🛠 ремонт';return}
+ clearInterval(repPoll);
+ repPoll=setInterval(async()=>{
+  try{const s=await j('/rep/status?f='+encodeURIComponent(f));
+   if(s.ready){clearInterval(repPoll);repPoll=null;
+    $('bRep').disabled=false;$('bRep').textContent='🛠 ремонт';
+    toast('сегмент перебран — играем валидную версию (без звука)');
+    playUrl('/rep.m3u8?f='+encodeURIComponent(f),
+      `${cur.name} ${$('seg').value||''} — ремонт`, 'seg', f)}
+  }catch(e){/* сетевой шум — продолжаем поллить */}},3000)};
 function goLive(){if(!cur)return;
  // окно живое (<45с) — свой буфер; устаревшее (оператор заморозил источник) — CDN
  if(cur.near&&cur.near_age>=0&&cur.near_age<45){playUrl(cur.near,cur.name+' — прямой эфир (свой буфер, ~8 с)','live');return}
@@ -654,7 +800,17 @@ function drawRects(w,h){const box=$('rects');box.innerHTML='';
   el.style.width=(f.bbox[2]-f.bbox[0])/w*100+'%';el.style.height=(f.bbox[3]-f.bbox[1])/h*100+'%';
   el.innerHTML=f.name?`<span class=lbl>${esc(f.name)} · ${Math.round(f.sim*100)}%</span>`
                      :`<span class=lbl style="background:#000000c0">${Math.round(f.score*100)}%</span>`;
-  el.onclick=()=>openDlg(i);box.appendChild(el)});}
+  el.onclick=()=>openDlg(i);box.appendChild(el)});
+ fitRects()}
+// #rects должен покрывать КОНТЕНТ картинки, а не бокс #fbox: инлайн-блок может
+// быть больше img (поля центрирования) — тогда рамки плывут, как плыли на видео.
+function fitRects(){const im=$('fimg'),bx=$('fbox'),rc=$('rects');
+ if(!im||!bx||!rc||!im.naturalWidth)return;
+ const ir=im.getBoundingClientRect(),br=bx.getBoundingClientRect();
+ rc.style.left=(ir.left-br.left)+'px';rc.style.top=(ir.top-br.top)+'px';
+ rc.style.width=ir.width+'px';rc.style.height=ir.height+'px'}
+$('fimg').addEventListener('load',fitRects);
+window.addEventListener('resize',fitRects);
 
 /* ---------- диалог зачисления ---------- */
 function personOptions(sel,keep){sel.innerHTML='<option value="">— выберите человека —';
@@ -932,6 +1088,16 @@ class H(BaseHTTPRequestHandler):
             txt = m3u8_one(q.get("f", [""])[0])
             self._send(200 if txt else 404, txt or "нет файла",
                        "application/vnd.apple.mpegurl")
+        elif u.path == "/rep.m3u8":
+            # GET /rep.m3u8?f=<сегмент> — freeze-fill ремейк (см. repair_segment).
+            # Первый запрос платный (~1-2 мин кодировки на Pi), дальше кэш отдаёт
+            # мгновенно. Блокирующий handler: ThreadingHTTPServer, запись не ждёт.
+            txt, ok = repair_segment(q.get("f", [""])[0])
+            self._send(200 if txt else 404, txt or "ремонт не удался (нет файла?)",
+                       "application/vnd.apple.mpegurl")
+        elif u.path == "/rep/status":
+            ok, mb = repair_state(q.get("f", [""])[0])
+            self._send(200, json.dumps({"ready": ok, "mb": mb}), "application/json")
         elif u.path.startswith("/media/"):
             self._file(urllib.parse.unquote(u.path[len("/media/"):]))
         elif u.path.startswith("/live/"):
@@ -942,6 +1108,24 @@ class H(BaseHTTPRequestHandler):
             self._send(404, "404", "text/plain")
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        if u.path == "/api/repair":
+            # запуск ремонта В ФОНЕ: кодировка 10-мин сегмента ~1-2 мин, а
+            # манифест hls.js ждёт ответа 10с — синхронный GET дал бы таймаут.
+            # Клиент: POST → поллить /rep/status → GET /rep.m3u8 (готовый кэш).
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n else b"{}"
+            try:
+                fname = json.loads(body).get("f", "")
+            except Exception:
+                fname = ""
+            if not fname or not SEG_RE.match(os.path.basename(fname)):
+                return self._send(400, json.dumps({"error": "нужно имя сегмента"}),
+                                  "application/json")
+            if not resolve_media(fname):
+                return self._send(404, json.dumps({"error": "нет такого файла"}),
+                                  "application/json")
+            threading.Thread(target=repair_segment, args=(fname,), daemon=True).start()
+            return self._send(202, json.dumps({"started": True}), "application/json")
         if not u.path.startswith("/faces/"):
             return self._send(404, "404", "text/plain")
         n = int(self.headers.get("Content-Length") or 0)
